@@ -63,6 +63,7 @@ def _summarize_event_timings(
     update_gaps = [right - left for left, right in zip(update_times, update_times[1:])]
     stable_emit_wall_by_id: dict[str, float] = {}
     timing_update_lags: list[float] = []
+    translation_stable_lags: list[float] = []
     for item in event_times:
         if item.get("type") == "transcript_update":
             for segment_id in item.get("stable_segment_ids") or []:
@@ -72,6 +73,21 @@ def _summarize_event_timings(
             if segment_id in stable_emit_wall_by_id:
                 timing_update_lags.append(
                     float(item["wall_sec"]) - stable_emit_wall_by_id[segment_id]
+                )
+        elif item.get("type") == "translation_stable":
+            source_ids = [
+                str(segment_id)
+                for segment_id in item.get("source_segment_ids") or []
+                if str(segment_id)
+            ]
+            if source_ids and all(
+                segment_id in stable_emit_wall_by_id for segment_id in source_ids
+            ):
+                source_ready_wall = max(
+                    stable_emit_wall_by_id[segment_id] for segment_id in source_ids
+                )
+                translation_stable_lags.append(
+                    float(item["wall_sec"]) - source_ready_wall
                 )
 
     final_wall = final_times[0] if final_times else None
@@ -101,6 +117,17 @@ def _summarize_event_timings(
         "timing_update_lag_p95_sec": (
             round(_percentile(timing_update_lags, 0.95), 3)
             if _percentile(timing_update_lags, 0.95) is not None
+            else None
+        ),
+        "translation_stable_lag_count": len(translation_stable_lags),
+        "translation_stable_lag_p50_sec": (
+            round(_percentile(translation_stable_lags, 0.50), 3)
+            if _percentile(translation_stable_lags, 0.50) is not None
+            else None
+        ),
+        "translation_stable_lag_p95_sec": (
+            round(_percentile(translation_stable_lags, 0.95), 3)
+            if _percentile(translation_stable_lags, 0.95) is not None
             else None
         ),
         "processing_speed_x": round(audio_sent_sec / elapsed_sec, 3)
@@ -1060,6 +1087,8 @@ async def _recv_events(
         elif event_type == "transcript_timing_update":
             timing["source_segment_id"] = str(event.get("source_segment_id") or "")
             timing["timing_status"] = str(event.get("timing_status") or "")
+        elif event_type == "translation_stable":
+            timing["source_segment_ids"] = _translation_source_segment_ids(event)
         event_times.append(timing)
         counters[event_type] = counters.get(event_type, 0) + 1
         contract_issues.extend(_record_event_contract(contract_state, event))

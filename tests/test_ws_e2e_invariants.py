@@ -13,6 +13,7 @@ from tools.ws_e2e_leak_check import (
     _final_event_contract_issues,
     _record_event_contract,
     _repetition_validation_issues,
+    _summarize_event_timings,
 )
 
 
@@ -116,6 +117,45 @@ def translation_unit(
         "targetLanguage": "English",
         "text": text,
     }
+
+
+def test_event_timing_summary_tracks_grouped_stable_translation_lag() -> None:
+    summary = _summarize_event_timings(
+        [
+            {
+                "type": "transcript_update",
+                "wall_sec": 1.0,
+                "stable_segment_ids": ["seg_000001"],
+            },
+            {
+                "type": "translation_stable",
+                "wall_sec": 1.4,
+                "source_segment_ids": ["seg_000001"],
+            },
+            {
+                "type": "transcript_update",
+                "wall_sec": 2.0,
+                "stable_segment_ids": ["seg_000002"],
+            },
+            {
+                "type": "transcript_update",
+                "wall_sec": 2.2,
+                "stable_segment_ids": ["seg_000003"],
+            },
+            {
+                "type": "translation_stable",
+                "wall_sec": 2.7,
+                "source_segment_ids": ["seg_000002", "seg_000003"],
+            },
+        ],
+        finish_sent_wall_sec=None,
+        elapsed_sec=3.0,
+        audio_sent_sec=3.0,
+    )
+
+    assert summary["translation_stable_lag_count"] == 2
+    assert summary["translation_stable_lag_p50_sec"] == 0.4
+    assert summary["translation_stable_lag_p95_sec"] == 0.5
 
 
 class TestWebSocketE2EInvariant:
