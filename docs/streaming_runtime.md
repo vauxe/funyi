@@ -251,6 +251,7 @@ Load-time flags:
 ```python
 Qwen3ASRModel.from_pretrained(
     "Qwen/Qwen3-ASR-1.7B",
+    audio_cuda_graph=True,
     cuda_graph=True,
     flashinfer=True,
     fused_rmsnorm=True,
@@ -272,11 +273,15 @@ returns `chunk_size_sec=0.5`, `unfixed_chunk_num=4`,
 and `spec_decode=True`.
 
 The local service prewarms the same live20/64-token CUDA graph shape used by
-the low-latency model streaming preset; library and tool graph-bucket defaults
-stay `1`. The realtime service requires forced-aligned timestamp patches for
-stable segments, while clients can render replaceable `partial` text for
-low-latency live subtitles. This is a service/session policy, not a library
-streaming default.
+the low-latency model streaming preset. This captures both single-token decode
+and the fixed-shape audio encoder core; variable-length packing/convolution and
+the shorter live20 ramp-up shapes remain eager. Library callers opting into
+`audio_cuda_graph=True` should call `prewarm_realtime_cuda_graph` with their
+steady-state window before streaming. Library and tool graph-bucket defaults
+stay `1`. The optimization leaves `chunk_size_sec=0.5` unchanged. The realtime
+service requires forced-aligned timestamp patches for stable segments, while
+clients can render replaceable `partial` text for low-latency live subtitles.
+This is a service/session policy, not a library streaming default.
 
 Keep ASR W8A16 / `quantized_linears` off for this streaming preset. The current
 W8A16 kernels help decode-bound offline ASR but slow the repeated-prefill live

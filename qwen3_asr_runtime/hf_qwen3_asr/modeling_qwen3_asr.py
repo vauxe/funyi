@@ -840,6 +840,19 @@ class Qwen3ASRAudioEncoder(Qwen3ASRPreTrainedModel):
         )
         return padded_feature, padded_mask_after_cnn
 
+    def _forward_encoder_core(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+    ) -> torch.Tensor:
+        for encoder_layer in self.layers:
+            hidden_states = encoder_layer(hidden_states, cu_seqlens)[0]
+
+        hidden_states = self.ln_post(hidden_states)
+        hidden_states = self.proj1(hidden_states)
+        hidden_states = self.act(hidden_states)
+        return self.proj2(hidden_states)
+
     @auto_docstring
     def forward(
         self,
@@ -891,18 +904,7 @@ class Qwen3ASRAudioEncoder(Qwen3ASRPreTrainedModel):
             -1, dtype=torch.int32
         )
 
-        for encoder_layer in self.layers:
-            layer_outputs = encoder_layer(
-                hidden_states,
-                cu_seqlens,
-            )
-
-            hidden_states = layer_outputs[0]
-
-        hidden_states = self.ln_post(hidden_states)
-        hidden_states = self.proj1(hidden_states)
-        hidden_states = self.act(hidden_states)
-        hidden_states = self.proj2(hidden_states)
+        hidden_states = self._forward_encoder_core(hidden_states, cu_seqlens)
         return BaseModelOutput(last_hidden_state=hidden_states)
 
     def padded_and_mask_function(

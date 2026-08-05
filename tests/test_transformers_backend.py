@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from qwen3_asr_runtime.backends.transformers import TransformersASRBackend
@@ -91,6 +92,18 @@ class _FailingCudaGraphDecoder:
         raise CudaGraphCaptureRequired()
 
 
+class _RecordingGraphRuntime:
+    def __init__(self) -> None:
+        self.freeze_count = 0
+        self.reset_count = 0
+
+    def freeze_runtime_capture(self) -> None:
+        self.freeze_count += 1
+
+    def reset_runtime(self) -> None:
+        self.reset_count += 1
+
+
 class _RecordingThinker:
     def __init__(self) -> None:
         self.generate_kwargs: dict | None = None
@@ -158,6 +171,69 @@ class TestTransformersBackendAttention:
         assert load_model.call_args.kwargs["attn_implementation"] == "flashinfer"
         assert model.thinker.model.config._attn_implementation == "flashinfer"
         assert model.thinker.audio_tower.config._attn_implementation == "flashinfer"
+
+
+class TestTransformersBackendAudioCudaGraph:
+    def test_from_pretrained_consumes_and_enables_audio_cuda_graph(self) -> None:
+        model = _fake_model()
+
+        with (
+            patch(
+                "qwen3_asr_runtime.backends.transformers.AutoModel.from_pretrained",
+                return_value=model,
+            ) as load_model,
+            patch(
+                "qwen3_asr_runtime.backends.transformers.AutoProcessor.from_pretrained",
+                return_value=object(),
+            ),
+            patch.object(
+                TransformersASRBackend, "enable_audio_cuda_graph"
+            ) as enable_audio_graph,
+        ):
+            TransformersASRBackend.from_pretrained("dummy-model", audio_cuda_graph=True)
+
+        assert "audio_cuda_graph" not in load_model.call_args.kwargs
+        enable_audio_graph.assert_called_once_with()
+
+    def test_audio_cuda_graph_requires_cuda(self) -> None:
+        backend = TransformersASRBackend(model=_fake_model(), processor=object())
+
+        with pytest.raises(RuntimeError, match="requires CUDA"):
+            backend.enable_audio_cuda_graph()
+
+    def test_audio_only_graph_is_prewarmed_frozen_and_reset(self) -> None:
+        backend = TransformersASRBackend(model=_fake_model(), processor=object())
+        audio_runtime = _RecordingGraphRuntime()
+        backend._audio_cuda_graph_runtime = audio_runtime
+
+        with patch.object(
+            backend, "infer_with_prompts", return_value=["transcript"]
+        ) as infer:
+            prewarmed = backend.prewarm_cuda_graph(
+                prompt="prompt", wav=torch.zeros(16).numpy(), max_new_tokens=8
+            )
+
+        assert prewarmed is True
+        infer.assert_called_once()
+        assert audio_runtime.freeze_count == 1
+
+        backend.reset_decode_runtime()
+        assert audio_runtime.reset_count == 1
+
+    def test_prewarm_freezes_decoder_and_audio_graphs_together(self) -> None:
+        backend = TransformersASRBackend(model=_fake_model(), processor=object())
+        decoder_runtime = _RecordingGraphRuntime()
+        audio_runtime = _RecordingGraphRuntime()
+        backend._cuda_graph_decoder = decoder_runtime
+        backend._audio_cuda_graph_runtime = audio_runtime
+
+        with patch.object(backend, "infer_with_prompts", return_value=["transcript"]):
+            assert backend.prewarm_cuda_graph(
+                prompt="prompt", wav=torch.zeros(16).numpy(), max_new_tokens=8
+            )
+
+        assert decoder_runtime.freeze_count == 1
+        assert audio_runtime.freeze_count == 1
 
 
 class TestTransformersBackendGeneration:

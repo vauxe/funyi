@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 from statistics import mean, median
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 import soundfile as sf
@@ -27,17 +27,23 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from qwen3_asr_runtime import Qwen3ASRModel
-from qwen3_asr_runtime.utils import normalize_language_name, validate_language
-from tools.streaming_regression_common import StreamingCaseSpec, run_streaming_case
-from tools.sweep_cer_vs_srt import (
+from qwen3_asr_runtime import Qwen3ASRModel  # noqa: E402
+from qwen3_asr_runtime.utils import (  # noqa: E402
+    normalize_language_name,
+    validate_language,
+)
+from tools.runtime_helpers import _dispose_model  # noqa: E402
+from tools.streaming_regression_common import (  # noqa: E402
+    StreamingCaseSpec,
+    run_streaming_case,
+)
+from tools.sweep_cer_vs_srt import (  # noqa: E402
     _cer,
     _normalize_for_cer,
     _pct,
     load_srt,
     srt_text_in_window,
 )
-from tools.runtime_helpers import _dispose_model
 
 _RESUME_ARG_KEYS = (
     "audio",
@@ -61,6 +67,8 @@ _RESUME_ARG_KEYS = (
     "language",
     "flashinfer",
     "cuda_graph_len_bucket",
+    "prewarm_cuda_graph",
+    "audio_cuda_graph",
     "fused_rmsnorm",
     "fused_linears",
     "quantized_linears",
@@ -147,6 +155,16 @@ def _parse_args() -> argparse.Namespace:
         help="Round CUDA graph/cache length up to this token bucket for graph paths.",
     )
     parser.add_argument(
+        "--prewarm-cuda-graph",
+        action="store_true",
+        help="Prewarm and freeze the graph path at the configured bounded-live shape.",
+    )
+    parser.add_argument(
+        "--audio-cuda-graph",
+        action="store_true",
+        help="Capture the audio encoder core for the graph path. Requires --prewarm-cuda-graph.",
+    )
+    parser.add_argument(
         "--fused-rmsnorm",
         action="store_true",
         help="Use F.rms_norm for optimized paths.",
@@ -200,6 +218,21 @@ def _parse_paths(value: str) -> list[str]:
     return paths
 
 
+def _validate_cuda_graph_sweep_args(
+    args: argparse.Namespace, selected_paths: list[str]
+) -> None:
+    if args.audio_cuda_graph and not args.prewarm_cuda_graph:
+        raise ValueError("--audio-cuda-graph requires --prewarm-cuda-graph")
+    if not args.prewarm_cuda_graph:
+        return
+    if "graph" not in selected_paths:
+        raise ValueError("--prewarm-cuda-graph requires the graph path")
+    if args.max_window_sec is None or float(args.max_window_sec) <= 0:
+        raise ValueError("--prewarm-cuda-graph requires --max-window-sec > 0")
+    if args.max_prefix_tokens is None or int(args.max_prefix_tokens) <= 0:
+        raise ValueError("--prewarm-cuda-graph requires --max-prefix-tokens > 0")
+
+
 def _flush(path: Optional[str], data: Dict[str, Any]) -> None:
     if not path:
         return
@@ -213,6 +246,9 @@ def _flush(path: Optional[str], data: Dict[str, Any]) -> None:
 def _resume_config(args_or_dict: argparse.Namespace | dict[str, Any]) -> dict[str, Any]:
     if isinstance(args_or_dict, dict):
         values = {key: args_or_dict.get(key) for key in _RESUME_ARG_KEYS}
+        for key in ("prewarm_cuda_graph", "audio_cuda_graph"):
+            if key not in args_or_dict:
+                values[key] = False
     else:
         values = {key: getattr(args_or_dict, key) for key in _RESUME_ARG_KEYS}
     if values.get("language") is not None:
@@ -321,7 +357,9 @@ def _summarize_partial_stability(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _load_model(args: argparse.Namespace, path_name: str) -> Qwen3ASRModel:
+def _load_model(
+    args: argparse.Namespace, path_name: str, *, force_language: str | None
+) -> Qwen3ASRModel:
     init_kwargs: dict[str, Any] = {
         "backend": "transformers",
         "dtype": _dtype(args.dtype),
@@ -342,14 +380,30 @@ def _load_model(args: argparse.Namespace, path_name: str) -> Qwen3ASRModel:
     if path_name == "graph":
         init_kwargs["cuda_graph"] = True
         init_kwargs["cuda_graph_len_bucket"] = int(args.cuda_graph_len_bucket)
+        if args.audio_cuda_graph:
+            init_kwargs["audio_cuda_graph"] = True
     model = Qwen3ASRModel.from_pretrained(args.model, **init_kwargs)
-    model.eval()
-    return model
+    try:
+        model.eval()
+        if path_name == "graph" and args.prewarm_cuda_graph:
+            prewarmed = model.prewarm_realtime_cuda_graph(
+                language=force_language,
+                max_window_sec=float(args.max_window_sec),
+                max_prefix_tokens=int(args.max_prefix_tokens),
+            )
+            if not prewarmed:
+                raise RuntimeError("CUDA graph prewarm failed for the graph path")
+        return model
+    except Exception:
+        model = None
+        _dispose_model()
+        raise
 
 
 def main() -> None:
     args = _parse_args()
     selected_paths = _parse_paths(args.paths)
+    _validate_cuda_graph_sweep_args(args, selected_paths)
     step_ms_list = _parse_steps(args.step_ms)
     stride_sec = args.stride_sec if args.stride_sec is not None else args.window_sec
     sample_rate = 16000
@@ -419,7 +473,7 @@ def main() -> None:
         if had_error:
             break
         print(f"loading path={path}")
-        model = _load_model(args, path)
+        model = _load_model(args, path, force_language=force_language)
         try:
             for idx, (start_sec, dur_sec) in enumerate(windows):
                 if had_error:

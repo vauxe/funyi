@@ -691,6 +691,7 @@ class TestRealtimeServerCli:
         assert args.model == "Qwen/Qwen3-ASR-1.7B"
         assert args.device_map is None
         assert args.cuda_graph is None
+        assert args.audio_cuda_graph is None
         assert args.flashinfer is None
         assert args.fused_rmsnorm is None
         assert args.fused_linears is None
@@ -1213,6 +1214,7 @@ class TestRealtimeServerCli:
         assert backend == "transformers"
         assert kwargs["device_map"] == "cuda:0"
         assert kwargs["cuda_graph"]
+        assert kwargs["audio_cuda_graph"]
         assert kwargs["cuda_graph_len_bucket"] == 64
         assert kwargs["flashinfer"]
         assert kwargs["fused_rmsnorm"]
@@ -1232,6 +1234,7 @@ class TestRealtimeServerCli:
         assert backend == "transformers"
         assert kwargs["device_map"] == "cuda:0"
         assert kwargs["cuda_graph"]
+        assert kwargs["audio_cuda_graph"]
         assert kwargs["cuda_graph_len_bucket"] == 64
         assert not kwargs["flashinfer"]
         assert kwargs["fused_rmsnorm"]
@@ -1271,6 +1274,7 @@ class TestRealtimeServerCli:
         assert kwargs["device_map"] == "cpu"
         assert kwargs["dtype"] == torch.float32
         assert not kwargs["cuda_graph"]
+        assert not kwargs["audio_cuda_graph"]
         assert not kwargs["flashinfer"]
         assert not kwargs["fused_rmsnorm"]
         assert not kwargs["fused_linears"]
@@ -1319,7 +1323,29 @@ class TestRealtimeServerCli:
         assert "device_map" not in kwargs
         assert kwargs["dtype"] == torch.float32
         assert not kwargs["cuda_graph"]
+        assert not kwargs["audio_cuda_graph"]
         assert not kwargs["flashinfer"]
+
+    def test_audio_cuda_graph_can_be_disabled_without_changing_decode_graph(
+        self,
+    ) -> None:
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "realtime_server.py",
+                    "--model",
+                    "model",
+                    "--no-audio-cuda-graph",
+                ],
+            ),
+            patch("realtime_server._torch_cuda_available", return_value=True),
+        ):
+            _, kwargs = _build_model_load(_parse_args())
+
+        assert kwargs["cuda_graph"]
+        assert not kwargs["audio_cuda_graph"]
 
     def test_w8a16_flag_forces_quantized_linears_on(self) -> None:
         with (
@@ -1402,6 +1428,46 @@ class TestRealtimeServerCli:
         with pytest.raises(RuntimeError):
             with patch("realtime_server._torch_cuda_available", return_value=True):
                 _prepare_cuda_graph_runtime(FakeModel(), args)
+
+    def test_audio_only_cuda_graph_is_still_prewarmed(self) -> None:
+        class FakeModel:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def prewarm_realtime_cuda_graph(self, **kwargs: object) -> bool:
+                del kwargs
+                self.calls += 1
+                return True
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "realtime_server.py",
+                "--no-cuda-graph",
+                "--audio-cuda-graph",
+            ],
+        ):
+            args = _parse_args()
+        model = FakeModel()
+
+        _prepare_cuda_graph_runtime(model, args)
+
+        assert model.calls == 1
+
+    def test_cuda_graph_prewarm_is_skipped_for_mlx(self) -> None:
+        class FakeModel:
+            def prewarm_realtime_cuda_graph(self, **kwargs: object) -> bool:
+                raise AssertionError("CUDA graph prewarm should not run for MLX")
+
+        with patch.object(
+            sys,
+            "argv",
+            ["realtime_server.py", "--backend", "mlx", "--audio-cuda-graph"],
+        ):
+            args = _parse_args()
+
+        _prepare_cuda_graph_runtime(FakeModel(), args)
 
     def test_cuda_graph_prewarm_is_skipped_for_explicit_cpu_device_map(self) -> None:
         class FakeModel:

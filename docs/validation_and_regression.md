@@ -92,7 +92,8 @@ TRANSFORMERS_VERBOSITY=error uv run python tools/sweep_streaming_cer_vs_srt.py \
   --output local_goldens/cer/streaming_cer_candidate.json
 ```
 
-Low-latency library profile:
+Low-latency library profile baseline. Keep CUDA graph prewarm enabled so the
+candidate changes only the audio encoder graph:
 
 ```bash
 TRANSFORMERS_VERBOSITY=error uv run python tools/sweep_streaming_cer_vs_srt.py \
@@ -100,10 +101,29 @@ TRANSFORMERS_VERBOSITY=error uv run python tools/sweep_streaming_cer_vs_srt.py \
   --paths graph --window-sec 60 --num-windows 167 --step-ms 500 \
   --chunk-size-sec 0.5 --unfixed-chunk-num 4 \
   --max-window-sec 20 --max-prefix-tokens 64 \
-  --timed --spec-decode --cuda-graph-len-bucket 64 \
+  --timed --spec-decode --cuda-graph-len-bucket 64 --prewarm-cuda-graph \
   --flashinfer --fused-rmsnorm --fused-linears \
-  --output local_goldens/cer/streaming_cer_service_profile.json
+  --output local_goldens/cer/streaming_cer_service_baseline.json
 ```
+
+Run the candidate with the same cadence and fixed live shape, adding only
+`--audio-cuda-graph`:
+
+```bash
+TRANSFORMERS_VERBOSITY=error uv run python tools/sweep_streaming_cer_vs_srt.py \
+  --audio "$ASR_AUDIO" --srt "$ASR_SRT" \
+  --paths graph --window-sec 60 --num-windows 167 --step-ms 500 \
+  --chunk-size-sec 0.5 --unfixed-chunk-num 4 \
+  --max-window-sec 20 --max-prefix-tokens 64 \
+  --timed --spec-decode --cuda-graph-len-bucket 64 --prewarm-cuda-graph \
+  --audio-cuda-graph \
+  --flashinfer --fused-rmsnorm --fused-linears \
+  --output local_goldens/cer/streaming_cer_service_candidate.json
+```
+
+Require identical final text hashes, CER, push counts, and model-decode update
+counts before comparing wall and active-update latency. Both runs retain the
+`500ms` push step and `0.5s` inference chunk.
 
 Use `--strip-ruby` for SRT files with furigana annotations.
 
@@ -123,6 +143,9 @@ nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,nohead
 This command is the ASR+timestamp-only service gate. It intentionally disables
 translation so ASR, timestamp, throughput, and shutdown metrics stay comparable.
 Use the launcher path so the same CLI defaults apply as in normal service startup.
+The CUDA service default includes the fixed-shape audio encoder graph; pass
+`--no-audio-cuda-graph` only for a same-command A/B baseline. This flag does not
+change the 0.5s inference cadence.
 Missing Hugging Face models are downloaded during startup. The default FireRed
 VAD ONNX assets are vendored under `third_party/firered-stream-vad-onnx`; a
 custom `--firered-vad-model-dir` must already exist locally.

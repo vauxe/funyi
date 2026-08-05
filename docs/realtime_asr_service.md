@@ -551,7 +551,8 @@ Protocol-visible service defaults:
 - missing Hugging Face models are downloaded during startup and reused from the
   local cache;
 - startup prewarms enabled model paths before the HTTP/WebSocket interface is
-  created: ASR cuda graph, HY-MT translation buckets for startup targets
+  created: ASR decode and fixed-shape audio-encoder CUDA graphs, HY-MT
+  translation buckets for startup targets
   (default `Chinese,English`; configure with
   `--translation-prewarm-target-language`), and forced-aligner timestamps.
   Translation targets outside the startup set are prewarmed once before first
@@ -560,7 +561,10 @@ Protocol-visible service defaults:
 
 The local service runtime profile uses the live20 model streaming preset
 (`chunk_size_sec=0.5`, `max_window_sec=20`, `max_prefix_tokens=64`,
-`spec_decode=True`) plus required forced-aligner timestamp patches.
+`spec_decode=True`) with `audio_cuda_graph` enabled on CUDA, plus required
+forced-aligner timestamp patches. The audio graph changes execution within an
+ASR update; it does not change the 0.5s update cadence. Use
+`--no-audio-cuda-graph` for an isolated fallback/A-B run.
 Optimization flags and rejected paths are in
 `@docs/performance_optimization.md`.
 

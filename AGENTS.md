@@ -41,9 +41,12 @@ validated single-user profile by default.
 - Known-language prompts are opt-in; auto language stays default.
 - Generic bounded-live prefix-mode start point is live30; stricter quality mode
   is live45.
-- Local service default is the live20 model streaming profile with `cuda_graph +
-  flashinfer + fused_rmsnorm + fused_linears` plus required forced-aligner
-  timestamp patches. The forced aligner also runs `fused_rmsnorm`
+- Local service default is the live20 model streaming profile with
+  `audio_cuda_graph + cuda_graph + flashinfer + fused_rmsnorm + fused_linears`
+  plus required forced-aligner timestamp patches. `audio_cuda_graph` captures
+  only the fixed-shape audio encoder core after eager packing/convolution; it
+  does not change the 0.5s inference cadence. The forced aligner also runs
+  `fused_rmsnorm`
   by default (`--timestamp-fused`, ~1.4x on the align forward; timestamp drift
   `<=0.16s` on `<=~1%` of boundaries, no word-count change). Linear fusion is NOT
   applied to the aligner: it is prefill-bound, so linear fusion is
@@ -77,6 +80,7 @@ validated single-user profile by default.
 - `qwen3_asr_runtime/mlx_forced_aligner.py`: MLX forced-aligner backend (`--backend mlx`)
 - `qwen3_asr_runtime/hf_qwen3_asr/`: local HF model/config/processor
 - `qwen3_asr_runtime/decode_runtime.py`: CUDA graph decode loop
+- `qwen3_asr_runtime/audio_graph_runtime.py`: fixed-shape audio encoder CUDA graph
 - `qwen3_asr_runtime/spec_decode.py`: streaming speculative verification
 - `qwen3_asr_runtime/flashinfer_attention.py`: FlashInfer decode attention
 - `qwen3_asr_runtime/quant_linears.py`: W8A16 linears

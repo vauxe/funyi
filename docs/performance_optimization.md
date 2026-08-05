@@ -10,6 +10,7 @@ validated single-user service profile.
 | kwarg | Flag | Effect |
 |---|---|---|
 | `cuda_graph=True` | `--cuda-graph` | captured single-token decode |
+| `audio_cuda_graph=True` | `--audio-cuda-graph` | captured fixed-shape audio encoder core |
 | `flashinfer=True` | `--flashinfer` | decode attention |
 | `fused_rmsnorm=True` | `--fused-rmsnorm` | `F.rms_norm` |
 | `fused_linears=True` | `--fused-linears` | fused qkv and gate/up |
@@ -36,6 +37,18 @@ discrete GPU, bf16, 60s CN median wall: base `~5s`, graph `1.89s`, FlashInfer
 
 Offline remains decode-bound. Streaming remains repeated-prefill bound until it
 gets stateful reuse.
+
+For the fixed-0.5s live20 service path, `audio_cuda_graph` keeps variable-shape
+audio packing and convolution eager, then replays the fixed-shape Transformer
+encoder layers and final projections. On a discrete GPU (bf16), the 20s audio core fell
+from `12.8373ms` to `4.9007ms` (`2.62x`). A same-model interleaved 60s streaming
+A/B fell from `5.6450s` to `5.2526s` median wall (`1.075x`, `6.95%` reduction),
+with the same 274-character output hash and CER `0.07114625`. The production
+WebSocket gate completed the same 60s fixture in `9.379s` (`6.397x` realtime),
+CER `0.071146`, with all 24 stable segments aligned and no event/repetition or
+resource validation issue. The service captures the live20 shape during startup
+prewarm; shorter ramp-up shapes stay eager. This optimization does not change
+the 0.5s inference interval, rolling window, rollback, or transcript semantics.
 
 ASR W8A16 remains offline-only. ASR streaming is prefill-bound (decode is ~14%
 of a live20 step), and the W8A16 Triton GEMM (fp32 `tl.dot`) makes multi-token
@@ -124,7 +137,7 @@ Do not reopen without new evidence:
   FlashInfer live profile; older 60s live checks measured no stable win and a
   same-run regression (`~10.6s` direct SDPA, `~10.35s` FA2, `~9.4s` dispatcher
   fallback)
-- Audio-feature block caching under the older sliding live window; hit rate was
+- Audio-feature block caching/reuse under the older sliding live window; hit rate was
   low, assembled features drifted from full recompute, and audio-tower-only
   speedup was only `~1.06x`
 - `torch.compile`, HF `StaticCache`, auto `max_new_tokens`
@@ -175,8 +188,10 @@ Do not reopen without new evidence:
   embeddings, only ~10% text** (260 audio vs 28 text tokens of 288). Cross-step
   KV reuse can only reuse the *text* prefix (the audio slides 0.5s/step), so it
   saves at most ~4ms of the ~42ms prefill — swamped by the `inputs_embeds` rebuild
-  + SDPA-increment overhead. The audio side is its own dead-end (feature caching
-  drifts, ~1.06x). So the earlier "~1.4x combined" ceiling was optimistic; the
+  + SDPA-increment overhead. Audio feature reuse is its own dead-end (feature
+  caching drifts, ~1.06x); this does not apply to the fixed-shape CUDA graph,
+  which recomputes the encoder exactly while removing launch overhead. So the
+  earlier "~1.4x combined" ceiling was optimistic; the
   reusable fraction is tiny. Do not reopen for single-user; only multi-user /
   much longer text contexts would change the 90/10 split.
 - First-decode-token via graph replay instead of the eager warmup forward: the

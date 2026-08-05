@@ -1995,6 +1995,15 @@ def _parse_args() -> argparse.Namespace:
         "--cuda-graph", action=argparse.BooleanOptionalAction, default=None
     )
     parser.add_argument(
+        "--audio-cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Capture the fixed-shape audio encoder core. Default: on for CUDA, "
+            "off otherwise. This does not change the streaming inference interval."
+        ),
+    )
+    parser.add_argument(
         "--flashinfer", action=argparse.BooleanOptionalAction, default=None
     )
     parser.add_argument(
@@ -2337,6 +2346,9 @@ def _build_model_load(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
 
     load_kwargs: dict[str, Any] = {
         "cuda_graph": _default_cuda_flag(args.cuda_graph, uses_cuda=uses_cuda),
+        "audio_cuda_graph": _default_cuda_flag(
+            args.audio_cuda_graph, uses_cuda=uses_cuda
+        ),
         "cuda_graph_len_bucket": 64,
         "flashinfer": _default_flashinfer_flag(args.flashinfer, uses_cuda=uses_cuda),
         "fused_rmsnorm": _default_optimized_flag(
@@ -2604,8 +2616,14 @@ def _prewarm_timestamp_runtime(actor: TimestampModelActor) -> None:
 
 
 def _cuda_graph_enabled(args: argparse.Namespace) -> bool:
-    if args.cuda_graph is not None:
-        return bool(args.cuda_graph)
+    if str(getattr(args, "backend", "auto") or "auto").lower() == "mlx":
+        return False
+    cuda_graph = getattr(args, "cuda_graph", None)
+    audio_cuda_graph = getattr(args, "audio_cuda_graph", None)
+    if cuda_graph is True or audio_cuda_graph is True:
+        return True
+    if cuda_graph is False and audio_cuda_graph is False:
+        return False
     return _uses_cuda_device(
         _resolve_device_map(getattr(args, "device_map", None), cpu_mode=_cpu_mode(args))
     )
@@ -2698,6 +2716,7 @@ def main() -> None:
     if args.backend == "mlx":
         # MLX has no CUDA graph, so skip the CUDA-only prewarm path.
         args.cuda_graph = False
+        args.audio_cuda_graph = False
     backend, load_kwargs = _build_model_load(args)
     _preflight_speech_gate(
         vad_mode=args.vad_mode,

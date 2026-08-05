@@ -8,12 +8,13 @@ import numpy as np
 import torch
 from transformers import AutoConfig, AutoModel, AutoProcessor
 
+from ..audio_graph_runtime import AudioEncoderCoreCudaGraph
+from ..decode_runtime import CudaGraphCaptureRequired, CudaGraphDecoder
 from ..hf_qwen3_asr import (
     Qwen3ASRConfig,
     Qwen3ASRForConditionalGeneration,
     Qwen3ASRProcessor,
 )
-from ..decode_runtime import CudaGraphCaptureRequired, CudaGraphDecoder
 from ..flashinfer_attention import register_flashinfer
 from ..fused_linears import patch_model_fused_linears
 from ..fused_rmsnorm import patch_model_rmsnorms
@@ -44,6 +45,7 @@ class TransformersASRBackend(ASRRuntimeBackend):
                 self.device = torch.device("cpu")
         self.dtype = getattr(model, "dtype", torch.float32)
         self._cuda_graph_decoder: Optional[CudaGraphDecoder] = None
+        self._audio_cuda_graph_runtime: Optional[AudioEncoderCoreCudaGraph] = None
 
     @classmethod
     def from_pretrained(
@@ -55,6 +57,7 @@ class TransformersASRBackend(ASRRuntimeBackend):
                 kwargs["attn_implementation"] = default_attn
 
         cuda_graph = bool(kwargs.pop("cuda_graph", False))
+        audio_cuda_graph = bool(kwargs.pop("audio_cuda_graph", False))
         cuda_graph_len_bucket = int(kwargs.pop("cuda_graph_len_bucket", 1))
         use_flashinfer = bool(kwargs.pop("flashinfer", False))
         use_fused_rmsnorm = bool(kwargs.pop("fused_rmsnorm", False))
@@ -102,9 +105,28 @@ class TransformersASRBackend(ASRRuntimeBackend):
             fix_mistral_regex=True,
         )
         backend = cls(model=model, processor=processor)
+        if audio_cuda_graph:
+            backend.enable_audio_cuda_graph()
         if cuda_graph:
             backend.enable_cuda_graph(graph_len_bucket=cuda_graph_len_bucket)
         return backend
+
+    def enable_audio_cuda_graph(self) -> None:
+        if self._audio_cuda_graph_runtime is not None:
+            return
+        try:
+            device_type = torch.device(self.device).type
+        except (TypeError, RuntimeError):
+            device_type = None
+        if device_type != "cuda" or not torch.cuda.is_available():
+            raise RuntimeError("audio_cuda_graph=True requires CUDA")
+        thinker = getattr(self.model, "thinker", None)
+        audio_tower = getattr(thinker, "audio_tower", None)
+        if audio_tower is None:
+            raise RuntimeError("audio_cuda_graph requires model.thinker.audio_tower")
+        runtime = AudioEncoderCoreCudaGraph(audio_tower)
+        audio_tower._forward_encoder_core = runtime
+        self._audio_cuda_graph_runtime = runtime
 
     def enable_cuda_graph(self, *, graph_len_bucket: int = 1) -> None:
         if self._cuda_graph_decoder is None:
@@ -115,11 +137,13 @@ class TransformersASRBackend(ASRRuntimeBackend):
     def freeze_cuda_graph_capture(self) -> None:
         if self._cuda_graph_decoder is not None:
             self._cuda_graph_decoder.freeze_runtime_capture()
+        if self._audio_cuda_graph_runtime is not None:
+            self._audio_cuda_graph_runtime.freeze_runtime_capture()
 
     def prewarm_cuda_graph(
         self, *, prompt: str, wav: np.ndarray, max_new_tokens: int
     ) -> bool:
-        if self._cuda_graph_decoder is None:
+        if self._cuda_graph_decoder is None and self._audio_cuda_graph_runtime is None:
             return False
         self.infer_with_prompts(
             [prompt],
@@ -127,12 +151,14 @@ class TransformersASRBackend(ASRRuntimeBackend):
             max_inference_batch_size=1,
             max_new_tokens=int(max_new_tokens),
         )
-        self._cuda_graph_decoder.freeze_runtime_capture()
+        self.freeze_cuda_graph_capture()
         return True
 
     def reset_decode_runtime(self) -> None:
         if self._cuda_graph_decoder is not None:
             self._cuda_graph_decoder.reset_runtime()
+        if self._audio_cuda_graph_runtime is not None:
+            self._audio_cuda_graph_runtime.reset_runtime()
 
     def eval(self) -> None:
         if hasattr(self.model, "eval"):

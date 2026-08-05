@@ -111,10 +111,11 @@ class Qwen3ASRModel:
     def low_latency_preset_kwargs(cls) -> Dict[str, Any]:
         """Streaming kwargs for single-user low-latency live captioning.
 
-        Pair with ``from_pretrained(cuda_graph=True, flashinfer=True,
-        fused_rmsnorm=True, fused_linears=True)`` on the loading side. See
-        ``@docs/streaming_runtime.md`` "Low-Latency Single-User Preset" and
-        the local streaming CER gate.
+        Pair with ``from_pretrained(audio_cuda_graph=True, cuda_graph=True,
+        flashinfer=True, fused_rmsnorm=True, fused_linears=True)`` and prewarm
+        the steady-state graph shape before streaming. See
+        ``@docs/streaming_runtime.md`` "Low-Latency Single-User Preset" and the
+        local streaming CER gate.
         """
         return {
             "chunk_size_sec": 0.5,
