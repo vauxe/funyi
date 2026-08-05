@@ -62,7 +62,7 @@ Hy-MT2 validation on 1200 opus cases (discrete GPU, batch-1 single-user decode,
   vs `fixed_mask`, `fused_rmsnorm` **~1.13x** vs `fixed_mask`, full stack
   **~1.51x** vs `generate`.
 
-`--translation-max-new-tokens 256` is a runaway/latency safety bound, **not** a
+The service's 256-token translation limit is a runaway/latency safety bound, **not** a
 speedup: it never binds on subtitle-length text (max 75 tok over 240 cases), so
 512→256 changes nothing on real workloads.
 See `@docs/realtime_translation_design.md` for the translation golden/gate

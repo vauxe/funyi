@@ -1,14 +1,12 @@
-.PHONY: help backend backend-download backend-asr desktop desktop-install desktop-lint desktop-format desktop-format-check desktop-check
+.PHONY: help backend backend-asr desktop desktop-install desktop-lint desktop-format desktop-format-check desktop-check
 
-BACKEND_ARGS ?=
 START_BACKEND := ./scripts/start_backend.sh
 DESKTOP_PNPM := cd desktop && corepack pnpm
 
 help:
 	@printf '%s\n' \
 	  'Targets:' \
-	  '  make backend            Start full backend with cached local models' \
-	  '  make backend-download   Start full backend and allow model downloads' \
+	  '  make backend            Start the default backend profile' \
 	  '  make backend-asr        Start ASR plus aligner, without translation' \
 	  '  make desktop            Start the desktop client' \
 	  '  make desktop-install    Install desktop dependencies' \
@@ -17,13 +15,10 @@ help:
 	  '  make desktop-check      Run desktop lint, format, type, and test gates'
 
 backend:
-	$(START_BACKEND) $(BACKEND_ARGS)
-
-backend-download:
-	FUNYI_ALLOW_DOWNLOADS=1 $(START_BACKEND) $(BACKEND_ARGS)
+	$(START_BACKEND)
 
 backend-asr:
-	FUNYI_TRANSLATION_MODEL= $(START_BACKEND) $(BACKEND_ARGS)
+	$(START_BACKEND) --no-translation
 
 desktop:
 	$(DESKTOP_PNPM) run dev

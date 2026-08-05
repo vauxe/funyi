@@ -30,7 +30,7 @@ validated single-user profile by default.
 - Streaming default remains full-audio re-feed unless `max_window_sec` is set.
 - MLX backends are opt-in Apple Silicon paths. Gate them by the same goldens as
   CUDA (CER / timestamp drift / chrF2), never by byte parity.
-- CPU is an opt-in fallback backend (`--allow-cpu` / `FUNYI_ALLOW_CPU=1`): fp32,
+- CPU is an opt-in fallback backend (`--allow-cpu`): fp32,
   CUDA-only optimizations off, not realtime. Gate it by the same goldens as
   CUDA/MLX, never by byte parity.
 
@@ -73,8 +73,8 @@ validated single-user profile by default.
 - `qwen3_asr_runtime/mlx_qwen3_asr/`: ground-up MLX ASR model layer; also serves the
   forced aligner timestamp head
 - `qwen3_asr_runtime/mlx_hunyuan/`: ground-up MLX Hunyuan decoder for HY-MT translation
-- `qwen3_asr_runtime/mlx_translation.py`: MLX HY-MT translator (`--translation-backend mlx`)
-- `qwen3_asr_runtime/mlx_forced_aligner.py`: MLX forced-aligner backend (`--timestamp-backend mlx`)
+- `qwen3_asr_runtime/mlx_translation.py`: MLX HY-MT translator (`--backend mlx`)
+- `qwen3_asr_runtime/mlx_forced_aligner.py`: MLX forced-aligner backend (`--backend mlx`)
 - `qwen3_asr_runtime/hf_qwen3_asr/`: local HF model/config/processor
 - `qwen3_asr_runtime/decode_runtime.py`: CUDA graph decode loop
 - `qwen3_asr_runtime/spec_decode.py`: streaming speculative verification

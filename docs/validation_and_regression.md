@@ -122,18 +122,17 @@ nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,nohead
 
 This command is the ASR+timestamp-only service gate. It intentionally disables
 translation so ASR, timestamp, throughput, and shutdown metrics stay comparable.
-Use the launcher path so the same FireRed VAD model-dir argument is passed as in
-normal service startup. Keep `FUNYI_ALLOW_DOWNLOADS=1` for a fresh host when the
-ASR/timestamp model caches are empty. The default FireRed VAD ONNX assets are
-vendored under `third_party/firered-stream-vad-onnx`; only custom
-`FUNYI_FIRERED_VAD_MODEL_DIR` overrides must already exist locally.
+Use the launcher path so the same CLI defaults apply as in normal service startup.
+Missing Hugging Face models are downloaded during startup. The default FireRed
+VAD ONNX assets are vendored under `third_party/firered-stream-vad-onnx`; a
+custom `--firered-vad-model-dir` must already exist locally.
 
 ```bash
-FUNYI_ALLOW_DOWNLOADS=1 FUNYI_TRANSLATION_MODEL= ./scripts/start_backend.sh
+./scripts/start_backend.sh --no-translation
 ```
 
-Run a short fast sanity gate first. Do not continue to the long gate if CER,
-stable segment count, repetition checks, or status counters indicate lost stable
+Run a short fast sanity gate first. Continue to the long gate when CER, stable
+segment count, repetition checks, and status counters all confirm intact stable
 text.
 
 ```bash

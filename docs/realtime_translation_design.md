@@ -309,7 +309,7 @@ cases for every source/target direction before timing. This keeps one-time HY-MT
 compile and prompt-shape generalization out of steady-state speed gates; use a
 numeric `--warmup` only for intentional cold-start experiments.
 
-The service uses `--translation-max-new-tokens 256` as a latency/runaway cap.
+The service uses a fixed 256-token latency/runaway cap.
 The model quality gate above uses the translator default `512` unless that cap is
 the change being tested.
 

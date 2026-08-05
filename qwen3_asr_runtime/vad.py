@@ -85,7 +85,9 @@ class PassthroughVadAdapter:
     def flush(self) -> list[VadBoundary]:
         was_active = self._active
         self._active = False
-        return [VadBoundary("speech_end", int(self._samples_seen))] if was_active else []
+        return (
+            [VadBoundary("speech_end", int(self._samples_seen))] if was_active else []
+        )
 
 
 @dataclass
@@ -234,8 +236,8 @@ class _FireRedStreamVadOnnxRunner:
             raise RuntimeError(
                 "FireRed Stream-VAD model files are missing: "
                 f"{', '.join(missing)}. "
-                "Set --firered-vad-model-dir or FUNYI_FIRERED_VAD_MODEL_DIR to a "
-                "directory containing fireredvad_stream_vad_with_cache.onnx and cmvn.ark."
+                "Set --firered-vad-model-dir to a directory containing "
+                "fireredvad_stream_vad_with_cache.onnx and cmvn.ark."
             )
         try:
             import kaldi_native_fbank as knf

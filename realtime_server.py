@@ -8,7 +8,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import sys
@@ -20,7 +19,6 @@ import wave
 
 import numpy as np
 
-from qwen3_asr_runtime.cuda_serialization import CUDA_GRAPH_CAPTURE_LOCK
 from qwen3_asr_runtime.offline_transcription import (
     OfflineTranscriptionInputError,
     OfflineTranscriptionOptions,
@@ -50,8 +48,6 @@ from qwen3_asr_runtime.language_support import (
     QWEN3_FORCED_ALIGNER_MODEL_CARD_LANGUAGES,
 )
 from qwen3_asr_runtime.translation import (
-    DEFAULT_HYMT_ATTN_IMPLEMENTATION,
-    DEFAULT_HYMT_DECODE_BACKEND,
     DEFAULT_HYMT_FUSED_RMSNORM,
     DEFAULT_HYMT_MODEL,
     DEFAULT_HYMT_W8A16,
@@ -76,7 +72,6 @@ from qwen3_asr_runtime.vad import (
     FireRedStreamVadConfig,
     PASSTHROUGH_VAD_MODE,
     PassthroughVadAdapter,
-    VAD_MODES,
     FireRedStreamVadAdapter,
 )
 
@@ -107,9 +102,14 @@ _SERVICE_TRANSLATION_PREWARM_TEXTS = (
     "这个地方我先试一下。",
     "这个地方我先试一下，等会儿看转录和翻译是否正常返回。",
 )
+_SERVICE_CUDA_GRAPH_PREWARM_LANGUAGE = "Chinese"
+_SERVICE_CUDA_GRAPH_PREWARM_WINDOW_SEC = 20.0
+_SERVICE_CUDA_GRAPH_PREWARM_PREFIX_TOKENS = 64
 _SERVICE_TIMESTAMP_PREWARM_LANGUAGE = "Chinese"
 _SERVICE_TIMESTAMP_PREWARM_TEXT = "你好。"
 _SERVICE_TIMESTAMP_PREWARM_DURATION_SEC = 1.0
+_DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-1.7B"
+_DEFAULT_TIMESTAMP_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
 _DEFAULT_DEBUG_AUDIO_DIR = "local_data/realtime_debug_audio"
 _DEFAULT_FIRERED_VAD_MODEL_DIR = str(DEFAULT_FIRERED_STREAM_VAD_MODEL_DIR)
 _DEFAULT_FIRERED_VAD_ONNX_THREADS = FireRedStreamVadConfig.onnx_intra_op_num_threads
@@ -440,7 +440,7 @@ def build_app(
             if target and translation_actor is None:
                 return error_response(
                     "translation_unavailable",
-                    "Translation was requested but the backend was not started with a translation model.",
+                    "Translation is disabled for this service.",
                     400,
                 )
             with tempfile.TemporaryDirectory(prefix="funyi-offline-") as tmpdir:
@@ -523,7 +523,7 @@ def build_app(
             if target and translation_actor is None:
                 return error_response(
                     "translation_unavailable",
-                    "Translation was requested but the backend was not started with a translation model.",
+                    "Translation is disabled for this service.",
                     400,
                 )
 
@@ -636,7 +636,7 @@ def build_app(
             if timestamp_actor is None or timestamp_config is None:
                 await _send_error_and_close(
                     websocket,
-                    "Realtime ASR requires --timestamp-model; ASR and forced aligner are one backend path.",
+                    "Realtime ASR requires a forced-aligner model.",
                     code=1011,
                 )
                 return
@@ -1933,7 +1933,9 @@ def _parse_args() -> argparse.Namespace:
         description="Run the Qwen3-ASR runtime realtime ASR WebSocket service."
     )
     parser.add_argument(
-        "--model", required=True, help="Model path or Hugging Face model id."
+        "--model",
+        default=_DEFAULT_ASR_MODEL,
+        help=f"Model path or Hugging Face model id. Default: {_DEFAULT_ASR_MODEL}.",
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -1960,17 +1962,19 @@ def _parse_args() -> argparse.Namespace:
         "--backend",
         default="auto",
         choices=["auto", "transformers", "mlx"],
-        help="ASR backend. 'auto' picks mlx on Apple Silicon (Metal) and transformers "
-        "elsewhere. 'mlx' forces the Apple Silicon backend; CUDA-only flags are ignored. "
-        "Add --allow-cpu to run the transformers backend on CPU.",
+        help="Service backend. 'auto' picks mlx on Apple Silicon (Metal) and "
+        "transformers/torch elsewhere. --allow-cpu makes 'auto' select the "
+        "transformers/torch CPU fallback; an explicit 'mlx' choice takes precedence. "
+        "'mlx' runs ASR, timestamps, and translation on Metal.",
     )
     parser.add_argument(
         "--allow-cpu",
         action="store_true",
         help=(
-            "Run the Torch/transformers backends on CPU. Supported but slow with "
-            "no realtime guarantee; intended for offline file transcription or "
-            "small models. Without this flag these backends require CUDA."
+            "Select the Torch/transformers fp32 CPU fallback. This overrides the "
+            "automatic MLX choice on Apple Silicon, while an explicit --backend mlx "
+            "choice takes precedence. CPU mode is intended for offline file "
+            "transcription or small models and has no realtime guarantee."
         ),
     )
     parser.add_argument(
@@ -2007,28 +2011,11 @@ def _parse_args() -> argparse.Namespace:
         "prefill ~3x at equal CER); pass --w8a16 to force on.",
     )
     parser.add_argument(
-        "--cuda-graph-prewarm", action=argparse.BooleanOptionalAction, default=True
-    )
-    parser.add_argument("--cuda-graph-prewarm-language", default="Chinese")
-    parser.add_argument("--cuda-graph-prewarm-window-sec", type=float, default=20.0)
-    parser.add_argument("--cuda-graph-prewarm-prefix-tokens", type=int, default=64)
-    parser.add_argument(
-        "--vad-mode",
-        default=DEFAULT_VAD_MODE,
-        choices=VAD_MODES,
-        help=(
-            "Realtime speech gate. Default firered-stream-vad uses FireRed "
-            "Stream-VAD with model cache; none passes all audio to ASR."
-        ),
-    )
-    parser.add_argument(
         "--firered-vad-model-dir",
-        default=os.environ.get(
-            "FUNYI_FIRERED_VAD_MODEL_DIR", _DEFAULT_FIRERED_VAD_MODEL_DIR
-        ),
+        default=_DEFAULT_FIRERED_VAD_MODEL_DIR,
         help=(
             "Directory containing fireredvad_stream_vad_with_cache.onnx and "
-            "cmvn.ark for vad-mode=firered-stream-vad."
+            "cmvn.ark for the default FireRed Stream-VAD gate."
         ),
     )
     parser.add_argument(
@@ -2043,12 +2030,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-vad",
         action="store_true",
-        help="Alias for --vad-mode none.",
+        help="Pass all audio to ASR without VAD speech gating.",
     )
     parser.add_argument(
         "--timestamp-model",
-        default=None,
-        help="Required forced-aligner model for realtime ASR.",
+        default=_DEFAULT_TIMESTAMP_MODEL,
+        help=f"Forced-aligner model for realtime ASR. Default: {_DEFAULT_TIMESTAMP_MODEL}.",
     )
     parser.add_argument(
         "--timestamp-device-map",
@@ -2067,14 +2054,6 @@ def _parse_args() -> argparse.Namespace:
             "model default otherwise."
         ),
     )
-    parser.add_argument("--timestamp-attn-implementation", default=None)
-    parser.add_argument(
-        "--timestamp-backend",
-        default="auto",
-        choices=["auto", "torch", "mlx"],
-        help="Forced-aligner backend. 'auto' follows the ASR backend (mlx on Apple Silicon). "
-        "'mlx' runs the aligner on Metal; CUDA-only flags (device_map, attn_implementation, fused) are ignored.",
-    )
     parser.add_argument(
         "--timestamp-fused",
         action=argparse.BooleanOptionalAction,
@@ -2084,23 +2063,20 @@ def _parse_args() -> argparse.Namespace:
         "can shift <=~1%% of timestamps by <=0.16s, no word-count change). Default: on for CUDA, "
         "off otherwise.",
     )
-    parser.add_argument(
-        "--timestamp-local-files-only",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
-    parser.add_argument("--timestamp-pad-ms", type=int, default=500)
     parser.add_argument("--timestamp-finish-timeout-ms", type=int, default=30_000)
-    parser.add_argument(
+    translation_model = parser.add_mutually_exclusive_group()
+    translation_model.add_argument(
         "--translation-model",
-        nargs="?",
-        const=DEFAULT_HYMT_MODEL,
-        default=None,
-        help=(
-            "Enable realtime translation with this model path or Hugging Face id. "
-            f"If no value is provided, uses {DEFAULT_HYMT_MODEL}."
-        ),
+        help=f"Translation model path or Hugging Face id. Default: {DEFAULT_HYMT_MODEL}.",
     )
+    translation_model.add_argument(
+        "--no-translation",
+        dest="translation_model",
+        action="store_const",
+        const=None,
+        help="Disable realtime translation.",
+    )
+    parser.set_defaults(translation_model=DEFAULT_HYMT_MODEL)
     parser.add_argument(
         "--translation-model-revision",
         default=None,
@@ -2114,30 +2090,12 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--translation-backend",
-        default="auto",
-        choices=["auto", "torch", "mlx"],
-        help="Translation backend. 'auto' follows the ASR backend (mlx on Apple Silicon). "
-        "'mlx' runs HY-MT on Metal; CUDA-only flags (device, w8a16, fused_rmsnorm, decode_backend) are ignored.",
-    )
-    parser.add_argument(
         "--translation-dtype",
         default=None,
         choices=["auto", "float16", "bfloat16", "float32"],
     )
     parser.add_argument(
         "--translation-preview", action=argparse.BooleanOptionalAction, default=True
-    )
-    parser.add_argument(
-        "--translation-preview-debounce-ms",
-        type=int,
-        default=_SERVICE_TRANSLATION_PREVIEW_DEBOUNCE_MS,
-    )
-    parser.add_argument("--translation-preview-timeout-ms", type=int, default=30_000)
-    parser.add_argument(
-        "--translation-max-new-tokens",
-        type=int,
-        default=_SERVICE_TRANSLATION_MAX_NEW_TOKENS,
     )
     parser.add_argument("--translation-stable-timeout-ms", type=int, default=30_000)
     parser.add_argument("--translation-stable-batch-size", type=int, default=1)
@@ -2150,17 +2108,6 @@ def _parse_args() -> argparse.Namespace:
             "to prewarm multiple targets; defaults to Chinese and English for the "
             "local single-user profile."
         ),
-    )
-    parser.add_argument(
-        "--translation-sample", action=argparse.BooleanOptionalAction, default=False
-    )
-    parser.add_argument(
-        "--translation-decode-backend",
-        default=DEFAULT_HYMT_DECODE_BACKEND,
-        choices=["fixed_mask", "generate"],
-    )
-    parser.add_argument(
-        "--translation-attn-implementation", default=DEFAULT_HYMT_ATTN_IMPLEMENTATION
     )
     parser.add_argument(
         "--translation-w8a16",
@@ -2177,15 +2124,8 @@ def _parse_args() -> argparse.Namespace:
         help="Apply fused F.rms_norm to HY-MT. Enabled by default for the validated "
         "CUDA Hy-MT2 translation profile; pass --no-translation-fused-rmsnorm to disable.",
     )
-    parser.add_argument(
-        "--translation-local-files-only",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
-    parser.add_argument("--translation-trust-remote-code", action="store_true")
     args = parser.parse_args()
-    if args.no_vad:
-        args.vad_mode = PASSTHROUGH_VAD_MODE
+    args.vad_mode = PASSTHROUGH_VAD_MODE if args.no_vad else DEFAULT_VAD_MODE
     return args
 
 
@@ -2357,35 +2297,16 @@ def _triton_available() -> bool:
     return triton is not None
 
 
-def _resolve_service_backends(args: argparse.Namespace) -> None:
-    """Resolve ``auto`` backend choices to concrete values for ASR + translation + aligner.
-
-    ``auto`` -> mlx on Apple Silicon (Metal), else the framework default
-    (transformers for ASR, torch for translation/aligner). Concrete ``mlx`` /
-    ``transformers`` / ``torch`` choices are honored as-is. Mutates ``args`` so all
-    downstream builders read a concrete backend.
-    """
-    prefer = _prefer_mlx()
-
-    def resolve_asr(choice: str) -> str:
-        choice = str(choice or "auto").lower()
-        if choice == "auto":
-            return "mlx" if prefer else "transformers"
-        if choice in {"mlx", "transformers"}:
-            return choice
-        return "transformers"
-
-    def resolve_aux(choice: str) -> str:
-        choice = str(choice or "auto").lower()
-        if choice in {"mlx", "torch"}:
-            return choice
-        if choice == "auto":
-            return "mlx" if args.backend == "mlx" else "torch"
-        return "torch"
-
-    args.backend = resolve_asr(args.backend)
-    args.translation_backend = resolve_aux(getattr(args, "translation_backend", "auto"))
-    args.timestamp_backend = resolve_aux(getattr(args, "timestamp_backend", "auto"))
+def _resolve_service_backend(choice: str, *, allow_cpu: bool = False) -> str:
+    """Resolve the one backend used by ASR, translation, and timestamps."""
+    backend = str(choice or "auto").lower()
+    if backend == "auto":
+        if allow_cpu:
+            return "transformers"
+        return "mlx" if _prefer_mlx() else "transformers"
+    if backend in {"mlx", "transformers"}:
+        return backend
+    return "transformers"
 
 
 def _build_model_load(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
@@ -2448,27 +2369,24 @@ def _build_translation(
     dtype = None if args.translation_dtype in {None, "auto"} else args.translation_dtype
     config = TranslationServiceConfig(
         preview_enabled=bool(args.translation_preview),
-        preview_debounce_ms=int(args.translation_preview_debounce_ms),
-        preview_timeout_ms=int(args.translation_preview_timeout_ms),
         stable_timeout_ms=int(args.translation_stable_timeout_ms),
-        max_new_tokens=int(args.translation_max_new_tokens),
+        max_new_tokens=_SERVICE_TRANSLATION_MAX_NEW_TOKENS,
         stable_batch_size=int(args.translation_stable_batch_size),
         prewarm_target_languages=_translation_prewarm_target_languages(
             args.translation_prewarm_target_language
         ),
     )
     generation_config = HYMTGenerationConfig(
-        max_new_tokens=int(args.translation_max_new_tokens),
-        do_sample=bool(args.translation_sample),
+        max_new_tokens=_SERVICE_TRANSLATION_MAX_NEW_TOKENS,
     )
-    if args.translation_backend == "mlx":
+    if args.backend == "mlx":
         # MLX (Apple Silicon): ground-up Hunyuan forward; CUDA-only flags ignored.
         from qwen3_asr_runtime.mlx_translation import MLXHYMTTranslator
 
         translator = MLXHYMTTranslator(
             model_path,
             dtype=dtype,
-            local_files_only=bool(args.translation_local_files_only),
+            local_files_only=False,
             model_revision=args.translation_model_revision,
             generation_config=generation_config,
         )
@@ -2499,10 +2417,7 @@ def _build_translation(
         device=translation_device,
         dtype=dtype,
         model_revision=args.translation_model_revision,
-        local_files_only=bool(args.translation_local_files_only),
-        trust_remote_code=bool(args.translation_trust_remote_code),
-        attn_implementation=args.translation_attn_implementation,
-        decode_backend=args.translation_decode_backend,
+        local_files_only=False,
         generation_config=generation_config,
         w8a16=translation_w8a16,
         fused_rmsnorm=(
@@ -2524,7 +2439,7 @@ def _build_aligner(
     if not model_path:
         return None, None
 
-    if args.timestamp_backend == "mlx":
+    if args.backend == "mlx":
         # MLX (Apple Silicon): ground-up aligner forward; CUDA-only flags ignored.
         from qwen3_asr_runtime.mlx_forced_aligner import MLXForcedAlignerBackend
 
@@ -2536,10 +2451,9 @@ def _build_aligner(
         aligner = MLXForcedAlignerBackend.from_pretrained(
             model_path,
             dtype=dtype_name,
-            local_files_only=bool(args.timestamp_local_files_only),
+            local_files_only=False,
         )
         config = RealtimeTimestampConfig(
-            pad_ms=int(args.timestamp_pad_ms),
             finish_timeout_ms=int(args.timestamp_finish_timeout_ms),
         )
         return aligner, config
@@ -2563,15 +2477,11 @@ def _build_aligner(
             "float32": torch.float32,
         }[dtype_name]
 
-    load_kwargs: dict[str, Any] = {
-        "local_files_only": bool(args.timestamp_local_files_only),
-    }
+    load_kwargs: dict[str, Any] = {"local_files_only": False}
     if device_map:
         load_kwargs["device_map"] = device_map
     if dtype is not None:
         load_kwargs["dtype"] = dtype
-    if args.timestamp_attn_implementation:
-        load_kwargs["attn_implementation"] = args.timestamp_attn_implementation
     # Fused RMSNorm on the aligner: ~1.4x per-segment align speedup (interleaved
     # A/B; ~1.39x on short realtime segments), timestamp drift <=0.16s on <=~1% of
     # boundaries with no word-count change. fused_linears is intentionally NOT
@@ -2584,7 +2494,6 @@ def _build_aligner(
 
     aligner = Qwen3ForcedAlignerBackend.from_pretrained(model_path, **load_kwargs)
     config = RealtimeTimestampConfig(
-        pad_ms=int(args.timestamp_pad_ms),
         finish_timeout_ms=int(args.timestamp_finish_timeout_ms),
     )
     return aligner, config
@@ -2702,15 +2611,15 @@ def _cuda_graph_enabled(args: argparse.Namespace) -> bool:
     )
 
 
-def _prewarm_realtime_cuda_graph(model: Any, args: argparse.Namespace) -> bool:
+def _prewarm_realtime_cuda_graph(model: Any) -> bool:
     prewarm = getattr(model, "prewarm_realtime_cuda_graph", None)
     if prewarm is None:
         return False
     return bool(
         prewarm(
-            language=args.cuda_graph_prewarm_language,
-            max_window_sec=float(args.cuda_graph_prewarm_window_sec),
-            max_prefix_tokens=int(args.cuda_graph_prewarm_prefix_tokens),
+            language=_SERVICE_CUDA_GRAPH_PREWARM_LANGUAGE,
+            max_window_sec=_SERVICE_CUDA_GRAPH_PREWARM_WINDOW_SEC,
+            max_prefix_tokens=_SERVICE_CUDA_GRAPH_PREWARM_PREFIX_TOKENS,
         )
     )
 
@@ -2718,24 +2627,22 @@ def _prewarm_realtime_cuda_graph(model: Any, args: argparse.Namespace) -> bool:
 def _prepare_cuda_graph_runtime(model: Any, args: argparse.Namespace) -> None:
     if not _cuda_graph_enabled(args):
         return
-    if args.cuda_graph_prewarm:
-        started = time.perf_counter()
-        _LOGGER.info(
-            "Prewarming ASR cuda graph language=%s window_sec=%.1f prefix_tokens=%d",
-            args.cuda_graph_prewarm_language,
-            float(args.cuda_graph_prewarm_window_sec),
-            int(args.cuda_graph_prewarm_prefix_tokens),
+    started = time.perf_counter()
+    _LOGGER.info(
+        "Prewarming ASR cuda graph language=%s window_sec=%.1f prefix_tokens=%d",
+        _SERVICE_CUDA_GRAPH_PREWARM_LANGUAGE,
+        _SERVICE_CUDA_GRAPH_PREWARM_WINDOW_SEC,
+        _SERVICE_CUDA_GRAPH_PREWARM_PREFIX_TOKENS,
+    )
+    if not _prewarm_realtime_cuda_graph(model):
+        raise RuntimeError(
+            "cuda graph prewarm is required but this backend does not support it"
         )
-        if not _prewarm_realtime_cuda_graph(model, args):
-            raise RuntimeError(
-                "cuda graph prewarm was requested but this backend does not support it"
-            )
-        _LOGGER.info(
-            "Prewarmed ASR cuda graph language=%s wall_ms=%d",
-            args.cuda_graph_prewarm_language,
-            int(round((time.perf_counter() - started) * 1000)),
-        )
-        return
+    _LOGGER.info(
+        "Prewarmed ASR cuda graph language=%s wall_ms=%d",
+        _SERVICE_CUDA_GRAPH_PREWARM_LANGUAGE,
+        int(round((time.perf_counter() - started) * 1000)),
+    )
 
 
 def _prewarm_mlx_asr(model: Any) -> None:
@@ -2752,16 +2659,6 @@ def _prewarm_mlx_asr(model: Any) -> None:
         "Prewarmed MLX ASR wall_ms=%d",
         int(round((time.perf_counter() - started) * 1000)),
     )
-
-
-def _translation_capture_lock(
-    args: argparse.Namespace, *, translation_enabled: bool
-) -> Any | None:
-    if not translation_enabled:
-        return None
-    if _cuda_graph_enabled(args) and not args.cuda_graph_prewarm:
-        return CUDA_GRAPH_CAPTURE_LOCK
-    return None
 
 
 def _load_on_thread(
@@ -2789,14 +2686,17 @@ def main() -> None:
 
     args = _parse_args()
     log_level = _configure_logging(args.log_level)
-    if not str(args.timestamp_model or "").strip():
-        raise RuntimeError(
-            "--timestamp-model is required; realtime ASR commits require ASR and forced aligner together."
+    args.backend = _resolve_service_backend(args.backend, allow_cpu=args.allow_cpu)
+    if _cpu_mode(args) and args.translation_model:
+        _LOGGER.warning(
+            "CPU mode is slow and not realtime; HY-MT (1.8B) is heavy on CPU. "
+            "Consider --no-translation and a smaller ASR model such as "
+            "Qwen/Qwen3-ASR-0.6B."
         )
-    _resolve_service_backends(args)
+    if not str(args.timestamp_model or "").strip():
+        raise RuntimeError("Realtime ASR requires a non-empty --timestamp-model.")
     if args.backend == "mlx":
-        # MLX has no cuda graph; force the flag off so the cuda-graph prewarm and the
-        # translation capture lock are skipped (the prewarm would otherwise raise).
+        # MLX has no CUDA graph, so skip the CUDA-only prewarm path.
         args.cuda_graph = False
     backend, load_kwargs = _build_model_load(args)
     _preflight_speech_gate(
@@ -2841,14 +2741,13 @@ def main() -> None:
         (translator, translation_service_config), translation_executor = (
             _load_on_thread(
                 lambda: _build_translation(args),
-                use_executor=(args.translation_backend == "mlx"),
+                use_executor=(args.backend == "mlx"),
                 thread_name="hymt-translation",
             )
         )
         if translator is not None:
             translation_actor = TranslationModelActor(
                 translator,
-                capture_lock=_translation_capture_lock(args, translation_enabled=True),
                 executor=translation_executor,
             )
         elif translation_executor is not None:
@@ -2857,7 +2756,7 @@ def main() -> None:
 
         (aligner, timestamp_config), timestamp_executor = _load_on_thread(
             lambda: _build_aligner(args),
-            use_executor=(args.timestamp_backend == "mlx"),
+            use_executor=(args.backend == "mlx"),
             thread_name="qwen3-timestamp",
         )
         if aligner is not None:

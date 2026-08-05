@@ -40,9 +40,9 @@ extremely long files remain bounded by local disk, runtime, and response size in
 practice.
 
 Query parameters are `language` (optional Qwen3-ASR language; empty means auto),
-`context`, `targetLanguage` / `target_language` (optional HY-MT target, requiring
-`--translation-model`), `timestamps` (default `true`), and `filename` (used only
-to preserve a safe temporary suffix for media decoding).
+`context`, `targetLanguage` / `target_language` (optional HY-MT target when
+translation is enabled), `timestamps` (default `true`), and `filename` (used
+only to preserve a safe temporary suffix for media decoding).
 
 Example:
 
@@ -104,9 +104,8 @@ names and is normalized case-insensitively. Omit it, set it to `null`, or set it
 to an empty string for auto language detection. Invalid languages are rejected
 before `ready`.
 
-If the service was started with `--translation-model`, `target_language`
-selects the per-session translation target. Targets must be in the HY-MT
-model-card language list:
+When translation is enabled, `target_language` selects the per-session target.
+Targets must be in the HY-MT model-card language list:
 
 ```json
 {"type":"start","session_id":"local","language":"Chinese","target_language":"English"}
@@ -146,9 +145,9 @@ timeout, emits `transcript_final`, then closes the WebSocket with close code
 
 Omitted fields are unchanged. Null or empty `language` returns future ASR to
 auto language detection; null or empty `target_language` disables future
-translation. Non-empty targets require `--translation-model`. The server flushes
-the current ASR tail before applying changed settings, and stable history is not
-rewritten or retranslated.
+translation. Non-empty targets require translation to be enabled at service
+startup. The server flushes the current ASR tail before applying changed
+settings, and stable history is not rewritten or retranslated.
 
 ## Server Events
 
@@ -467,9 +466,10 @@ Recoverable command errors do not automatically close the session.
 
 ## Aligned Realtime Mode
 
-Realtime ASR requires `--timestamp-model <model>`. Stable-segment public timing
-is one forced-aligned `start_ms` / `end_ms` pair; sample-clock estimates are not
-published as stable segment timestamps.
+Realtime ASR always loads a forced-aligner model; use `--timestamp-model` to
+replace the default. Stable-segment public timing is one forced-aligned
+`start_ms` / `end_ms` pair; sample-clock estimates are not published as stable
+segment timestamps.
 
 Realtime commits use the ForcedAligner model-card language list. Because the
 service publishes stable text only with forced-aligner timestamp patches,
@@ -540,24 +540,23 @@ Protocol-visible service defaults:
 
 - one active WebSocket session;
 - stable history requires ASR text stability, and final timestamp quality
-  requires forced-aligner patches; clients
-  should render replaceable `partial` in a local compact view for low-latency
-  subtitles;
-- forced-aligner model is required with `--timestamp-model`;
-- timestamp defaults: `--timestamp-finish-timeout-ms=30000`,
-  `--timestamp-local-files-only`;
-- translation is available only when the service starts with
-  `--translation-model`.
-- direct `realtime_server.py` starts with translation disabled unless
-  `--translation-model` is passed; `scripts/start_backend.sh` passes the default
-  HY-MT2 model unless `FUNYI_TRANSLATION_MODEL=` disables it.
+  requires forced-aligner patches; clients should render replaceable `partial`
+  in a local compact view for low-latency subtitles;
+- forced-aligner model defaults to `Qwen/Qwen3-ForcedAligner-0.6B` and can be
+  replaced with `--timestamp-model`;
+- timestamp finish timeout defaults to 30000 ms, and alignment crops include
+  500 ms of context on each side;
+- translation defaults to `tencent/Hy-MT2-1.8B`; use `--translation-model` to
+  replace it or `--no-translation` to disable translation;
+- missing Hugging Face models are downloaded during startup and reused from the
+  local cache;
 - startup prewarms enabled model paths before the HTTP/WebSocket interface is
   created: ASR cuda graph, HY-MT translation buckets for startup targets
   (default `Chinese,English`; configure with
   `--translation-prewarm-target-language`), and forced-aligner timestamps.
   Translation targets outside the startup set are prewarmed once before first
-  use. Prewarm failure fails startup or the request instead of exposing a cold or
-  partially initialized runtime.
+  use. Startup and first-use prewarm failures surface immediately as startup or
+  request errors.
 
 The local service runtime profile uses the live20 model streaming preset
 (`chunk_size_sec=0.5`, `max_window_sec=20`, `max_prefix_tokens=64`,
@@ -585,10 +584,10 @@ uv run --group test pytest
 
 Use `tools/ws_e2e_leak_check.py` after starting the service through
 `./scripts/start_backend.sh` for service smoke, CER, update-gap, memory, and
-shutdown checks. The launcher passes the configured FireRed VAD model directory
-to `realtime_server.py`; startup validates the configured speech gate before
-binding the service. Each WebSocket session creates and warms its own gate
-instance.
+shutdown checks. The launcher forwards CLI arguments unchanged;
+`realtime_server.py` owns the validated defaults and validates the configured
+speech gate before binding the service. Each WebSocket session creates and warms
+its own gate instance.
 The JSON summary includes `final_document_contract.checked`; realtime sessions
 that omit `transcript_final.document` report `false`, so final-document
 `translationUnits[]` coverage must be validated by offline/file stream tests or

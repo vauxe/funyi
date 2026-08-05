@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/cda710b8-5a05-4bd0-9e9f-5d2c9bc1de68
 - Python 3.11+; Python 3.12 recommended.
 - `uv`.
 - Backend: Windows/Linux/WSL with NVIDIA CUDA, macOS 14+ on Apple Silicon, or
-  opt-in CPU fallback with `FUNYI_ALLOW_CPU=1` (slow).
+  an opt-in CPU fallback with `--allow-cpu`.
 - Desktop: Node.js with Corepack `pnpm`, Rust/Cargo, and Windows/macOS native
   build tools.
 - Model download access, or local model directories.
@@ -25,15 +25,14 @@ Xcode Command Line Tools on macOS.
 
 ## Models
 
-| Role | Default | Override |
+| Role | Default | CLI flag |
 |---|---|---|
-| ASR | `Qwen/Qwen3-ASR-1.7B` | `FUNYI_ASR_MODEL` / `--model` |
-| Timestamps | `Qwen/Qwen3-ForcedAligner-0.6B` | `FUNYI_TIMESTAMP_MODEL` / `--timestamp-model` |
-| Translation | `tencent/Hy-MT2-1.8B` | `FUNYI_TRANSLATION_MODEL` / `--translation-model` |
+| ASR | `Qwen/Qwen3-ASR-1.7B` | `--model` |
+| Timestamps | `Qwen/Qwen3-ForcedAligner-0.6B` | `--timestamp-model` |
+| Translation | `tencent/Hy-MT2-1.8B` | `--translation-model` |
 
-Set `FUNYI_TRANSLATION_MODEL=` to disable translation. Restart the backend after
-changing model variables. Apple Silicon MLX model ids are documented in
-`docs/macos_mlx.md`.
+`--no-translation` disables translation. Restart the backend after changing
+models. Apple Silicon MLX model IDs are documented in `docs/macos_mlx.md`.
 
 ## Quick Start
 
@@ -43,21 +42,18 @@ From the repository root:
 uv sync --python 3.12 --frozen
 ```
 
-Start the backend. Use the download variable on first run or when model caches
-are empty.
+Start the backend. Missing Hugging Face models are downloaded during startup
+and reused from the local cache on later runs.
 
 Linux, WSL, or macOS:
 
 ```bash
-FUNYI_ALLOW_DOWNLOADS=1 ./scripts/start_backend.sh
 ./scripts/start_backend.sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-$env:FUNYI_ALLOW_DOWNLOADS = "1"
-.\scripts\start_backend.ps1
 .\scripts\start_backend.ps1
 ```
 
@@ -83,22 +79,26 @@ ws://127.0.0.1:8000/ws/asr
 
 ## Common Runs
 
+Runtime configuration is CLI-only. Run `./scripts/start_backend.sh --help` for
+the complete option list.
+
 | Command | What it does |
 |---|---|
-| `FUNYI_ALLOW_DOWNLOADS=1 ./scripts/start_backend.sh` | Start full backend and allow model downloads. |
-| `./scripts/start_backend.sh` | Start full backend from cached/local models. |
-| `FUNYI_TRANSLATION_MODEL= ./scripts/start_backend.sh` | Start ASR plus timestamps, without translation. |
-| `FUNYI_PORT=8001 ./scripts/start_backend.sh` | Start on another port. |
+| `./scripts/start_backend.sh` | Start the default backend profile. |
+| `./scripts/start_backend.sh --no-translation` | Start the ASR-and-timestamps profile. |
+| `./scripts/start_backend.sh --port 8001` | Start on another port. |
 | `./scripts/start_backend.sh --no-vad` | Disable VAD speech gating. |
-| `FUNYI_ALLOW_CPU=1 ./scripts/start_backend.sh` | CPU fallback; slow, not realtime. |
+| `./scripts/start_backend.sh --allow-cpu` | Start the slower-than-realtime CPU fallback. |
 
-In Windows PowerShell, use `.\scripts\start_backend.ps1` and set variables with
-`$env:NAME = "value"` before running the script.
+On Apple Silicon, `--allow-cpu` overrides automatic MLX selection. An explicit
+`--backend mlx` keeps the MLX backend.
 
-Windows `start_backend.ps1` sets `TORCHDYNAMO_DISABLE=1` and
-`TORCH_COMPILE_DISABLE=1` by default when unset, so the default HY-MT translation
-path does not require a separate TorchInductor/Triton setup. No
-`TORCH_COMPILE` variable is needed.
+In Windows PowerShell, replace `./scripts/start_backend.sh` with
+`.\scripts\start_backend.ps1`; the CLI flags are identical.
+
+On Windows, `start_backend.ps1` supplies the eager-execution guardrails
+`TORCHDYNAMO_DISABLE=1` and `TORCH_COMPILE_DISABLE=1` when they are absent. The
+default HY-MT path therefore uses PyTorch eager mode.
 
 ## Documentation
 

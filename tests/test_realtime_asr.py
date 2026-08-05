@@ -20,7 +20,6 @@ import pytest
 import torch
 
 from realtime_server import (
-    CUDA_GRAPH_CAPTURE_LOCK,
     _DebugAudioRecorder,
     _PcmDebugSummary,
     TranslationServiceConfig,
@@ -47,14 +46,13 @@ from realtime_server import (
     _receive_start,
     _publish_session_events,
     _receive_or_sender_failed,
-    _resolve_service_backends,
+    _resolve_service_backend,
     _send_queued_events,
     _session_translation_config,
     _should_log_realtime_event,
     _streaming_ready_payload,
     _timestamp_prewarm_audio,
     _translation_prewarm_target_languages,
-    _translation_capture_lock,
     _uvicorn_log_level,
 )
 from qwen3_asr_runtime.language_support import (
@@ -280,30 +278,19 @@ def assert_transcript_update_invariants(events: list[dict[str, object]]) -> None
         assert partial is None or isinstance(partial, dict)
 
 
-def test_resolve_service_backends_auto_uses_mlx_on_apple_silicon() -> None:
-    args = SimpleNamespace(
-        backend="auto", translation_backend="auto", timestamp_backend="auto"
-    )
-
+def test_resolve_service_backend_auto_uses_mlx_on_apple_silicon() -> None:
     with patch("realtime_server._prefer_mlx", return_value=True):
-        _resolve_service_backends(args)
-
-    assert args.backend == "mlx"
-    assert args.translation_backend == "mlx"
-    assert args.timestamp_backend == "mlx"
+        assert _resolve_service_backend("auto") == "mlx"
 
 
-def test_resolve_service_backends_auto_follows_explicit_transformers_backend() -> None:
-    args = SimpleNamespace(
-        backend="transformers", translation_backend="auto", timestamp_backend="auto"
-    )
-
+def test_resolve_service_backend_auto_uses_transformers_for_cpu_fallback() -> None:
     with patch("realtime_server._prefer_mlx", return_value=True):
-        _resolve_service_backends(args)
+        assert _resolve_service_backend("auto", allow_cpu=True) == "transformers"
 
-    assert args.backend == "transformers"
-    assert args.translation_backend == "torch"
-    assert args.timestamp_backend == "torch"
+
+def test_resolve_service_backend_honors_explicit_transformers_backend() -> None:
+    with patch("realtime_server._prefer_mlx", return_value=True):
+        assert _resolve_service_backend("transformers") == "transformers"
 
 
 class TestTranscriptStore:
@@ -649,10 +636,59 @@ class TestTailSelector:
 
 
 class TestRealtimeServerCli:
-    def test_gpu_runtime_is_default(self) -> None:
-        with patch.object(sys, "argv", ["realtime_server.py", "--model", "model"]):
+    def test_help_hides_internal_runtime_policy(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        removed_options = {
+            "--allow-downloads",
+            "--cuda-graph-prewarm",
+            "--cuda-graph-prewarm-language",
+            "--cuda-graph-prewarm-prefix-tokens",
+            "--cuda-graph-prewarm-window-sec",
+            "--timestamp-attn-implementation",
+            "--timestamp-backend",
+            "--timestamp-local-files-only",
+            "--timestamp-pad-ms",
+            "--translation-attn-implementation",
+            "--translation-backend",
+            "--translation-decode-backend",
+            "--translation-local-files-only",
+            "--translation-max-new-tokens",
+            "--translation-preview-debounce-ms",
+            "--translation-preview-timeout-ms",
+            "--translation-sample",
+            "--translation-trust-remote-code",
+            "--vad-mode",
+        }
+
+        with (
+            patch.object(sys, "argv", ["realtime_server.py", "--help"]),
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            _parse_args()
+
+        assert exit_info.value.code == 0
+        help_text = capsys.readouterr().out
+        assert not removed_options.intersection(help_text.split())
+
+    def test_translation_model_requires_a_value(self) -> None:
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["realtime_server.py", "--translation-model"],
+            ),
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            _parse_args()
+
+        assert exit_info.value.code == 2
+
+    def test_validated_local_profile_is_default(self) -> None:
+        with patch.object(sys, "argv", ["realtime_server.py"]):
             args = _parse_args()
 
+        assert args.model == "Qwen/Qwen3-ASR-1.7B"
         assert args.device_map is None
         assert args.cuda_graph is None
         assert args.flashinfer is None
@@ -660,21 +696,17 @@ class TestRealtimeServerCli:
         assert args.fused_linears is None
         assert args.w8a16 is None
         assert not args.allow_cpu
-        assert args.cuda_graph_prewarm
-        assert args.cuda_graph_prewarm_language == "Chinese"
-        assert args.cuda_graph_prewarm_window_sec == 20.0
-        assert args.cuda_graph_prewarm_prefix_tokens == 64
-        assert args.timestamp_model is None
+        assert args.backend == "auto"
+        assert args.timestamp_model == "Qwen/Qwen3-ForcedAligner-0.6B"
         assert args.timestamp_fused is None
-        assert args.timestamp_local_files_only
-        assert args.timestamp_pad_ms == 500
         assert args.timestamp_finish_timeout_ms == 30000
-        assert args.translation_model is None
-        assert args.translation_preview_debounce_ms == 700
+        assert args.translation_model == "tencent/Hy-MT2-1.8B"
+        assert args.translation_preview
         assert args.translation_stable_timeout_ms == 30000
         assert args.translation_stable_batch_size == 1
         assert args.translation_prewarm_target_language is None
-        assert not args.translation_sample
+        assert args.translation_w8a16 is None
+        assert args.translation_fused_rmsnorm is None
         assert args.log_level == "info"
         assert not args.save_debug_audio
         assert args.debug_audio_dir == "local_data/realtime_debug_audio"
@@ -683,6 +715,28 @@ class TestRealtimeServerCli:
         assert args.firered_vad_model_dir == "third_party/firered-stream-vad-onnx"
         assert args.firered_vad_onnx_threads == 4
 
+    def test_no_translation_disables_translation(self) -> None:
+        with patch.object(sys, "argv", ["realtime_server.py", "--no-translation"]):
+            args = _parse_args()
+
+        assert args.translation_model is None
+
+    def test_runtime_configuration_does_not_read_funyi_environment(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "FUNYI_ASR_MODEL": "environment/asr",
+                    "FUNYI_FIRERED_VAD_MODEL_DIR": "environment/vad",
+                },
+            ),
+            patch.object(sys, "argv", ["realtime_server.py"]),
+        ):
+            args = _parse_args()
+
+        assert args.model == "Qwen/Qwen3-ASR-1.7B"
+        assert args.firered_vad_model_dir == "third_party/firered-stream-vad-onnx"
+
     def test_no_vad_can_disable_vad(self) -> None:
         with patch.object(
             sys, "argv", ["realtime_server.py", "--model", "model", "--no-vad"]
@@ -690,17 +744,6 @@ class TestRealtimeServerCli:
             args = _parse_args()
 
         assert args.no_vad
-        assert args.vad_mode == "none"
-
-    def test_vad_mode_can_disable_vad(self) -> None:
-        with patch.object(
-            sys,
-            "argv",
-            ["realtime_server.py", "--model", "model", "--vad-mode", "none"],
-        ):
-            args = _parse_args()
-
-        assert not args.no_vad
         assert args.vad_mode == "none"
 
     def test_build_speech_gate_passes_firered_vad_config(self) -> None:
@@ -774,6 +817,56 @@ class TestRealtimeServerCli:
                 main()
 
         assert events == ["preflight"]
+
+    def test_main_does_not_report_cpu_mode_for_explicit_mlx_backend(self) -> None:
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "realtime_server.py",
+                    "--backend",
+                    "mlx",
+                    "--allow-cpu",
+                ],
+            ),
+            patch("realtime_server._LOGGER.warning") as warning,
+            patch("realtime_server._build_model_load", return_value=("mlx", {})),
+            patch(
+                "realtime_server._preflight_speech_gate",
+                side_effect=RuntimeError("stop after backend selection"),
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="stop after backend selection"):
+                main()
+
+        warning.assert_not_called()
+
+    def test_main_auto_selects_transformers_for_cpu_fallback_on_apple_silicon(
+        self,
+    ) -> None:
+        def build_model_load(args: Any) -> tuple[str, dict[str, object]]:
+            assert args.backend == "transformers"
+            return "transformers", {}
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["realtime_server.py", "--allow-cpu"],
+            ),
+            patch("realtime_server._prefer_mlx", return_value=True),
+            patch("realtime_server._LOGGER.warning") as warning,
+            patch("realtime_server._build_model_load", side_effect=build_model_load),
+            patch(
+                "realtime_server._preflight_speech_gate",
+                side_effect=RuntimeError("stop after backend selection"),
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="stop after backend selection"):
+                main()
+
+        warning.assert_called_once()
 
     def test_firered_vad_threads_must_be_positive(self) -> None:
         with patch.object(
@@ -942,14 +1035,6 @@ class TestRealtimeServerCli:
             assert wav.getnframes() == 3
             assert wav.readframes(3) == b"\x00\x00\xff\x7f\x00\x80"
 
-    def test_translation_sampling_can_be_enabled(self) -> None:
-        with patch.object(
-            sys,
-            "argv",
-            ["realtime_server.py", "--model", "model", "--translation-sample"],
-        ):
-            assert _parse_args().translation_sample
-
     def test_translation_stable_batch_size_can_be_configured(self) -> None:
         with patch.object(
             sys,
@@ -990,22 +1075,6 @@ class TestRealtimeServerCli:
         ):
             assert not _parse_args().w8a16
 
-    def test_translation_model_flag_uses_default_model_when_value_is_omitted(
-        self,
-    ) -> None:
-        with patch.object(
-            sys,
-            "argv",
-            ["realtime_server.py", "--model", "model", "--translation-model"],
-        ):
-            args = _parse_args()
-
-        assert args.translation_model == "tencent/Hy-MT2-1.8B"
-        assert not args.translation_trust_remote_code
-        assert args.translation_decode_backend == "fixed_mask"
-        assert args.translation_w8a16 is None
-        assert args.translation_fused_rmsnorm is None
-
     def test_translation_model_can_be_configured(self) -> None:
         with patch.object(
             sys,
@@ -1020,7 +1089,7 @@ class TestRealtimeServerCli:
         ):
             assert _parse_args().translation_model == "local/hymt"
 
-    def test_translation_model_enables_translation_without_default_target(self) -> None:
+    def test_translation_model_uses_validated_service_policy(self) -> None:
         with patch.object(
             sys,
             "argv",
@@ -1032,8 +1101,6 @@ class TestRealtimeServerCli:
                 "local/hymt",
                 "--translation-model-revision",
                 "abc123",
-                "--no-translation-local-files-only",
-                "--translation-trust-remote-code",
                 "--no-translation-w8a16",
                 "--no-translation-fused-rmsnorm",
                 "--allow-cpu",
@@ -1053,9 +1120,14 @@ class TestRealtimeServerCli:
         kwargs = translator_class.call_args.kwargs
         assert kwargs["model_revision"] == "abc123"
         assert not kwargs["local_files_only"]
-        assert kwargs["trust_remote_code"]
         assert not kwargs["w8a16"]
         assert not kwargs["fused_rmsnorm"]
+        generation_config = kwargs["generation_config"]
+        assert generation_config.max_new_tokens == 256
+        assert not generation_config.do_sample
+        assert "trust_remote_code" not in kwargs
+        assert "attn_implementation" not in kwargs
+        assert "decode_backend" not in kwargs
 
     def test_translation_prewarm_uses_actor_and_configured_target_buckets(self) -> None:
         class FakeTranslationActor:
@@ -1292,7 +1364,7 @@ class TestRealtimeServerCli:
             ],
         ):
             args = _parse_args()
-            _resolve_service_backends(args)
+            args.backend = _resolve_service_backend(args.backend)
             backend, kwargs = _build_model_load(args)
 
         assert backend == "mlx"
@@ -1369,46 +1441,6 @@ class TestRealtimeServerCli:
         ):
             args = _parse_args()
             _prepare_cuda_graph_runtime(FakeModel(), args)
-
-    def test_translation_uses_capture_lock_when_asr_prewarm_is_disabled(self) -> None:
-        class FakeModel:
-            def prewarm_realtime_cuda_graph(self, **kwargs: object) -> bool:
-                raise AssertionError("prewarm should not run")
-
-        with patch.object(
-            sys,
-            "argv",
-            ["realtime_server.py", "--model", "model", "--no-cuda-graph-prewarm"],
-        ):
-            args = _parse_args()
-
-        with patch("realtime_server._torch_cuda_available", return_value=True):
-            lock = _translation_capture_lock(args, translation_enabled=True)
-
-        assert lock is CUDA_GRAPH_CAPTURE_LOCK
-
-    def test_translation_actor_needs_no_capture_lock_after_default_asr_cuda_graph_prewarm(
-        self,
-    ) -> None:
-        class FakeModel:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def prewarm_realtime_cuda_graph(self, **kwargs: object) -> bool:
-                del kwargs
-                self.calls += 1
-                return True
-
-        with patch.object(sys, "argv", ["realtime_server.py", "--model", "model"]):
-            args = _parse_args()
-
-        model = FakeModel()
-        with patch("realtime_server._torch_cuda_available", return_value=True):
-            _prepare_cuda_graph_runtime(model, args)
-            lock = _translation_capture_lock(args, translation_enabled=True)
-
-        assert model.calls == 1
-        assert lock is None
 
     def test_translation_build_uses_cpu_profile_when_cpu_is_allowed(
         self,
@@ -1561,7 +1593,7 @@ class TestRealtimeServerCli:
             ],
         ):
             args = _parse_args()
-            _resolve_service_backends(args)
+            args.backend = _resolve_service_backend(args.backend)
 
         aligner = object()
         with (
@@ -1595,7 +1627,7 @@ class TestRealtimeServerCli:
             ],
         ):
             args = _parse_args()
-            _resolve_service_backends(args)
+            args.backend = _resolve_service_backend(args.backend)
 
         aligner = object()
         with (
@@ -1627,7 +1659,7 @@ class TestRealtimeServerCli:
             ],
         ):
             args = _parse_args()
-            _resolve_service_backends(args)
+            args.backend = _resolve_service_backend(args.backend)
 
         aligner = object()
         with (
@@ -2163,58 +2195,7 @@ class TestRealtimeServerTranslationOrdering:
             types.append((await queue.get())["type"])
         assert types == ["transcript_timing_update", "transcript_final"]
 
-    def test_launcher_only_passes_configured_firered_model_dir(
-        self, tmp_path: Path
-    ) -> None:
-        custom_root = tmp_path / "user-data"
-        custom_root.mkdir()
-        sentinel = custom_root / "keep.txt"
-        sentinel.write_text("do not move or delete", encoding="utf-8")
-        model_dir = custom_root / "pretrained_models" / "onnx_models"
-        marker = tmp_path / "git-was-called"
-        fake_bin = tmp_path / "bin"
-        fake_bin.mkdir()
-        fake_uv = fake_bin / "uv"
-        fake_uv.write_text(
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n",
-            encoding="utf-8",
-        )
-        fake_uv.chmod(0o755)
-        fake_git = fake_bin / "git"
-        fake_git.write_text(
-            f"#!/usr/bin/env bash\ntouch {marker!s}\nexit 42\n",
-            encoding="utf-8",
-        )
-        fake_git.chmod(0o755)
-
-        env = {
-            **os.environ,
-            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
-            "FUNYI_ALLOW_DOWNLOADS": "1",
-            "FUNYI_FIRERED_VAD_MODEL_DIR": str(model_dir),
-            "FUNYI_TRANSLATION_MODEL": "",
-        }
-        result = subprocess.run(
-            ["bash", "scripts/start_backend.sh"],
-            cwd=Path(__file__).resolve().parents[1],
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-
-        assert result.returncode == 0
-        assert not marker.exists()
-        assert sentinel.read_text(encoding="utf-8") == "do not move or delete"
-        args = result.stdout.splitlines()
-        assert "--firered-vad-model-dir" in args
-        assert args[args.index("--firered-vad-model-dir") + 1] == str(model_dir)
-        assert "--no-timestamp-local-files-only" in args
-
-    def test_launcher_defaults_to_vendored_firered_model_dir(
-        self, tmp_path: Path
-    ) -> None:
+    def test_launcher_forwards_only_cli_configuration(self, tmp_path: Path) -> None:
         fake_bin = tmp_path / "bin"
         fake_bin.mkdir()
         fake_uv = fake_bin / "uv"
@@ -2227,9 +2208,58 @@ class TestRealtimeServerTranslationOrdering:
         env = {
             **os.environ,
             "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "FUNYI_ASR_MODEL": "environment/asr",
             "FUNYI_TRANSLATION_MODEL": "",
         }
-        env.pop("FUNYI_FIRERED_VAD_MODEL_DIR", None)
+        result = subprocess.run(
+            [
+                "bash",
+                "scripts/start_backend.sh",
+                "--model",
+                "cli/asr",
+                "--port",
+                "8001",
+                "--no-translation",
+                "--allow-cpu",
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+
+        assert result.returncode == 0
+        assert result.stdout.splitlines() == [
+            "run",
+            "--frozen",
+            "python",
+            "realtime_server.py",
+            "--model",
+            "cli/asr",
+            "--port",
+            "8001",
+            "--no-translation",
+            "--allow-cpu",
+        ]
+
+    def test_launcher_starts_default_profile_without_arguments(
+        self, tmp_path: Path
+    ) -> None:
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_uv = fake_bin / "uv"
+        fake_uv.write_text(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n",
+            encoding="utf-8",
+        )
+        fake_uv.chmod(0o755)
+
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        }
         result = subprocess.run(
             ["bash", "scripts/start_backend.sh"],
             cwd=Path(__file__).resolve().parents[1],
@@ -2241,21 +2271,24 @@ class TestRealtimeServerTranslationOrdering:
         )
 
         assert result.returncode == 0
-        args = result.stdout.splitlines()
-        assert "--firered-vad-model-dir" in args
-        assert (
-            args[args.index("--firered-vad-model-dir") + 1]
-            == "third_party/firered-stream-vad-onnx"
-        )
+        assert result.stdout.splitlines() == [
+            "run",
+            "--frozen",
+            "python",
+            "realtime_server.py",
+        ]
 
     def test_windows_launcher_disables_torch_compile_by_default(self) -> None:
         script = (
             Path(__file__).resolve().parents[1] / "scripts" / "start_backend.ps1"
         ).read_text(encoding="utf-8")
 
-        assert 'Set-EnvDefault "TORCHDYNAMO_DISABLE" "1"' in script
-        assert 'Set-EnvDefault "TORCH_COMPILE_DISABLE" "1"' in script
-        assert 'Set-EnvDefault "TORCH_COMPILE" ' not in script
+        assert "FUNYI_" not in script
+        assert '$env:TORCHDYNAMO_DISABLE = "1"' in script
+        assert '$env:TORCH_COMPILE_DISABLE = "1"' in script
+        assert "$env:TORCH_COMPILE = " not in script
+        assert '"realtime_server.py"' in script
+        assert "$uvArgs += $RemainingArgs" in script
         assert "TorchInductor/Triton" in script
 
 
