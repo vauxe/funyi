@@ -28,7 +28,7 @@ const USER_FACING_ERROR_RULES: UserFacingErrorRule[] = [
   },
   {
     matches: (value) => /^(?:WS error|WebSocket connection failed)/i.test(value),
-    message: "Connection failed.",
+    message: "Backend unavailable. Start Funyi from the repository root.",
   },
   {
     matches: (value) => /WebSocket closed before start/i.test(value),

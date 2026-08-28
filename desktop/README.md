@@ -11,13 +11,32 @@ microphone input, sends 16 kHz `pcm_s16le` frames to `/ws/asr`, and uses
 
 ## Run
 
-Start the backend from the repository root first. See `../README.md`.
+Use the supervised source launcher from the repository root. It installs or
+refreshes desktop packages when needed, waits for the backend to become ready,
+starts the client, and cleans up only the backend process that it owns.
 
-Then run the desktop client:
+macOS:
+
+```bash
+./scripts/start_funyi.sh
+```
+
+Windows PowerShell:
+
+```powershell
+.\scripts\start_funyi.ps1
+```
+
+Run `./scripts/start_funyi.sh --doctor` on macOS or
+`.\scripts\start_funyi.ps1 --doctor` on Windows to check prerequisites without
+loading models. See `../README.md` for backend profile options.
+
+To run the backend and desktop client separately, start the backend from the
+repository root first and then run:
 
 ```powershell
 cd desktop
-corepack pnpm install
+corepack pnpm install --frozen-lockfile
 corepack pnpm run dev
 ```
 

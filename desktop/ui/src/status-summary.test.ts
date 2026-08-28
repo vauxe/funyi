@@ -73,6 +73,20 @@ test("maps technical errors to compact user-facing status text", () => {
     summarizeStatus(
       {
         ...EMPTY_STATUS,
+        connectionStatus: "WebSocket connection failed.",
+      },
+      "idle",
+    ),
+    {
+      text: "Backend unavailable. Start Funyi from the repository root.",
+      tone: "error",
+    },
+  );
+
+  assert.deepEqual(
+    summarizeStatus(
+      {
+        ...EMPTY_STATUS,
         connectionStatus: "Another realtime session is active.",
       },
       "idle",

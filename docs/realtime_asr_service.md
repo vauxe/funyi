@@ -12,7 +12,7 @@ in `@docs/realtime_translation_design.md`.
 
 The service exposes:
 
-- `GET /healthz` -> `{"status":"ok"}`
+- `GET /healthz` -> `{"status":"ok","service":"funyi"}`
 - `POST /api/transcriptions` for one-shot local file transcription.
 - `POST /api/transcriptions/stream` for incremental local file transcription.
 - `WS /ws/asr` for one active local realtime session.

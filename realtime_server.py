@@ -406,7 +406,7 @@ def build_app(
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
-        return {"status": "ok"}
+        return {"status": "ok", "service": "funyi"}
 
     def error_response(code: str, message: str, status_code: int) -> Any:
         return JSONResponse(

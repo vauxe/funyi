@@ -55,6 +55,22 @@ class FakeTranslationActor:
 
 
 @pytest.mark.asyncio
+async def test_healthz_identifies_the_funyi_service() -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        app = build_app(model=object(), asr_executor=executor)
+        response = await asgi_request(app, "/healthz", method="GET")
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    assert response["status"] == 200
+    assert json.loads(bytes(response["body"]).decode("utf-8")) == {
+        "status": "ok",
+        "service": "funyi",
+    }
+
+
+@pytest.mark.asyncio
 async def test_offline_transcription_route_streams_upload_and_returns_document(
     monkeypatch,
 ) -> None:
