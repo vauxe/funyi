@@ -51,6 +51,9 @@ _MACOS_BUILD_TOOLS_ERROR = (
 _WINDOWS_BUILD_TOOLS_ERROR = (
     "Visual Studio Build Tools 2022 with Desktop development with C++ was not found."
 )
+_COREPACK_MISSING_ERROR = (
+    "Corepack was not found. Install Node.js with Corepack enabled."
+)
 
 
 def _find_vswhere(
@@ -123,7 +126,7 @@ def prerequisite_errors(
         errors.append("The native desktop client supports Windows and macOS only.")
     required_tools = (
         ("uv", "uv was not found. Install it from https://docs.astral.sh/uv/."),
-        ("corepack", "Corepack was not found. Install Node.js with Corepack enabled."),
+        ("corepack", _COREPACK_MISSING_ERROR),
         (
             "cargo",
             "Cargo was not found. Install the Rust toolchain from https://rustup.rs/.",
@@ -261,10 +264,17 @@ def _install_desktop_dependencies(
 ) -> None:
     print("Checking desktop dependencies...", flush=True)
     run(
-        ["corepack", "pnpm", "install", "--frozen-lockfile"],
+        _corepack_command("pnpm", "install", "--frozen-lockfile"),
         cwd=DESKTOP_DIR,
         check=True,
     )
+
+
+def _corepack_command(*arguments: str) -> list[str]:
+    executable = shutil.which("corepack")
+    if executable is None:
+        raise LauncherError(_COREPACK_MISSING_ERROR)
+    return [executable, *arguments]
 
 
 def _new_instance_id() -> str:
@@ -362,7 +372,7 @@ def run(argv: Sequence[str] | None = None) -> int:
             print("Funyi backend is ready.", flush=True)
 
         desktop = subprocess.run(
-            ["corepack", "pnpm", "run", "dev"],
+            _corepack_command("pnpm", "run", "dev"),
             cwd=DESKTOP_DIR,
             check=False,
         )

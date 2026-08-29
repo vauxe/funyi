@@ -92,7 +92,13 @@ def test_desktop_dependency_install_is_delegated_to_frozen_pnpm(
     import tools.start_desktop as launcher
 
     calls: list[tuple[list[str], Path, bool]] = []
+    corepack = "C:/Program Files/nodejs/corepack.CMD"
     monkeypatch.setattr(launcher, "DESKTOP_DIR", Path("/repo/desktop"))
+    monkeypatch.setattr(
+        launcher.shutil,
+        "which",
+        lambda name: corepack if name == "corepack" else None,
+    )
 
     def run(command: list[str], *, cwd: Path, check: bool) -> None:
         calls.append((command, cwd, check))
@@ -101,7 +107,7 @@ def test_desktop_dependency_install_is_delegated_to_frozen_pnpm(
 
     assert calls == [
         (
-            ["corepack", "pnpm", "install", "--frozen-lockfile"],
+            [corepack, "pnpm", "install", "--frozen-lockfile"],
             Path("/repo/desktop"),
             True,
         )
@@ -459,10 +465,16 @@ def test_run_starts_waits_launches_and_stops_an_owned_backend(
     process = FakeProcess()
     states = iter([False, False])
     events: list[str] = []
+    corepack = "C:/Program Files/nodejs/corepack.CMD"
 
     monkeypatch.setattr(launcher, "prerequisite_errors", lambda: [])
     monkeypatch.setattr(launcher, "is_funyi_ready", lambda: next(states))
     monkeypatch.setattr(launcher, "_new_instance_id", lambda: "launch-123")
+    monkeypatch.setattr(
+        launcher.shutil,
+        "which",
+        lambda name: corepack if name == "corepack" else None,
+    )
     monkeypatch.setattr(
         launcher,
         "_install_desktop_dependencies",
@@ -494,14 +506,14 @@ def test_run_starts_waits_launches_and_stops_an_owned_backend(
         ),
     )
 
-    monkeypatch.setattr(
-        launcher.subprocess,
-        "run",
-        lambda *args, **kwargs: (
-            events.append("desktop"),
-            SimpleNamespace(returncode=4),
-        )[1],
-    )
+    def run_desktop(command: list[str], *, cwd: Path, check: bool) -> object:
+        assert command == [corepack, "pnpm", "run", "dev"]
+        assert cwd == launcher.DESKTOP_DIR
+        assert not check
+        events.append("desktop")
+        return SimpleNamespace(returncode=4)
+
+    monkeypatch.setattr(launcher.subprocess, "run", run_desktop)
     monkeypatch.setattr(
         launcher,
         "stop_owned_process",
