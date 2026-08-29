@@ -7,15 +7,14 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from enum import Enum
 from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -25,19 +24,10 @@ _PROFILE_OPTIONS_READY_ERROR = (
     "A Funyi backend is already running, so explicit profile options cannot be applied. "
     "Stop that backend or start without --allow-cpu/--no-translation."
 )
-_PORT_OCCUPIED_ERROR = (
-    "Port 8000 is already in use by a service that is not a ready Funyi backend."
-)
 
 
 class LauncherError(RuntimeError):
     """An actionable source-launcher failure."""
-
-
-class ServiceState(Enum):
-    AVAILABLE = "available"
-    READY = "ready"
-    OCCUPIED = "occupied"
 
 
 class ManagedProcess(Protocol):
@@ -155,10 +145,13 @@ def backend_command(
     repo_root: Path = REPO_ROOT,
     *,
     python_executable: str = sys.executable,
+    instance_id: str | None = None,
     allow_cpu: bool = False,
     no_translation: bool = False,
 ) -> list[str]:
     command = [python_executable, str(repo_root / "realtime_server.py")]
+    if instance_id is not None:
+        command.extend(("--instance-id", instance_id))
     if allow_cpu:
         command.append("--allow-cpu")
     if no_translation:
@@ -178,21 +171,12 @@ def backend_environment(
     return result
 
 
-def probe_service(
+def is_funyi_ready(
+    expected_instance_id: str | None = None,
     *,
-    host: str = "127.0.0.1",
-    port: int = 8000,
     health_url: str = HEALTH_URL,
     timeout_sec: float = 0.5,
-) -> ServiceState:
-    try:
-        with socket.create_connection((host, port), timeout=timeout_sec):
-            pass
-    except ConnectionRefusedError:
-        return ServiceState.AVAILABLE
-    except OSError:
-        return ServiceState.OCCUPIED
-
+) -> bool:
     try:
         with urllib.request.urlopen(health_url, timeout=timeout_sec) as response:
             payload = json.loads(response.read(4096))
@@ -202,21 +186,21 @@ def probe_service(
                 and payload.get("status") == "ok"
                 and payload.get("service") == "funyi"
             ):
-                return ServiceState.READY
+                return expected_instance_id is None or (
+                    payload.get("instance_id") == expected_instance_id
+                )
     except (OSError, ValueError):
         pass
-    return ServiceState.OCCUPIED
+    return False
 
 
-def _validate_service_state(state: ServiceState, *, reuse_ready: bool) -> None:
-    if state is ServiceState.OCCUPIED:
-        raise LauncherError(_PORT_OCCUPIED_ERROR)
-    if state is ServiceState.READY and not reuse_ready:
+def _validate_ready_backend(*, ready: bool, reuse_ready: bool) -> None:
+    if ready and not reuse_ready:
         raise LauncherError(_PROFILE_OPTIONS_READY_ERROR)
 
 
 def start_backend_if_needed(
-    state: ServiceState,
+    ready: bool,
     *,
     command: Sequence[str],
     cwd: Path,
@@ -224,8 +208,8 @@ def start_backend_if_needed(
     reuse_ready: bool = True,
     popen: Callable[..., ManagedProcess] = subprocess.Popen,
 ) -> ManagedProcess | None:
-    _validate_service_state(state, reuse_ready=reuse_ready)
-    if state is ServiceState.READY:
+    _validate_ready_backend(ready=ready, reuse_ready=reuse_ready)
+    if ready:
         return None
     return popen(list(command), cwd=cwd, env=dict(env))
 
@@ -233,7 +217,8 @@ def start_backend_if_needed(
 def wait_for_backend(
     process: ManagedProcess,
     *,
-    probe: Callable[[], ServiceState] = probe_service,
+    instance_id: str,
+    probe: Callable[[str], bool] = is_funyi_ready,
     timeout_sec: float,
     poll_interval_sec: float = 0.5,
     monotonic: Callable[[], float] = time.monotonic,
@@ -241,13 +226,13 @@ def wait_for_backend(
 ) -> None:
     deadline = monotonic() + timeout_sec
     while True:
-        if probe() is ServiceState.READY:
-            return
         return_code = process.poll()
         if return_code is not None:
             raise LauncherError(
                 f"Funyi backend exited before it became ready (exit code {return_code})."
             )
+        if probe(instance_id):
+            return
         if monotonic() >= deadline:
             raise LauncherError(
                 f"Funyi backend did not become ready within {timeout_sec:g} seconds."
@@ -282,21 +267,26 @@ def _install_desktop_dependencies(
     )
 
 
-def _print_doctor(errors: Sequence[str], state: ServiceState) -> int:
+def _new_instance_id() -> str:
+    return uuid4().hex
+
+
+def _print_doctor(errors: Sequence[str], ready: bool) -> int:
     if errors:
         for error in errors:
             print(f"[fail] {error}")
     else:
         print("[ok] Supported desktop platform and source toolchain found.")
 
-    if state is ServiceState.READY:
+    if ready:
         print("[ok] A ready Funyi backend is already listening on 127.0.0.1:8000.")
-    elif state is ServiceState.AVAILABLE:
-        print("[ok] Port 8000 is available for the Funyi backend.")
     else:
-        print("[fail] Port 8000 is occupied by another service.")
+        print(
+            "[info] No ready Funyi backend detected. "
+            "Port ownership will be verified when the backend starts."
+        )
 
-    return 1 if errors or state is ServiceState.OCCUPIED else 0
+    return 1 if errors else 0
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -306,7 +296,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--doctor",
         action="store_true",
-        help="Check source prerequisites and port availability without starting Funyi.",
+        help="Check source prerequisites and backend readiness without starting Funyi.",
     )
     parser.add_argument(
         "--allow-cpu",
@@ -333,22 +323,24 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def run(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     errors = prerequisite_errors()
-    initial_state = probe_service()
+    initially_ready = is_funyi_ready()
     if args.doctor:
-        return _print_doctor(errors, initial_state)
+        return _print_doctor(errors, initially_ready)
     if errors:
         raise LauncherError("\n".join(errors))
     reuse_ready = not (args.allow_cpu or args.no_translation)
-    _validate_service_state(initial_state, reuse_ready=reuse_ready)
+    _validate_ready_backend(ready=initially_ready, reuse_ready=reuse_ready)
 
     _install_desktop_dependencies()
-    current_state = probe_service()
+    ready = is_funyi_ready()
+    instance_id = _new_instance_id()
     command = backend_command(
+        instance_id=instance_id,
         allow_cpu=args.allow_cpu,
         no_translation=args.no_translation,
     )
     backend = start_backend_if_needed(
-        current_state,
+        ready,
         command=command,
         cwd=REPO_ROOT,
         env=backend_environment(),
@@ -362,7 +354,11 @@ def run(argv: Sequence[str] | None = None) -> int:
                 "Waiting for model download, loading, and prewarm; backend logs remain visible...",
                 flush=True,
             )
-            wait_for_backend(backend, timeout_sec=args.startup_timeout_sec)
+            wait_for_backend(
+                backend,
+                instance_id=instance_id,
+                timeout_sec=args.startup_timeout_sec,
+            )
             print("Funyi backend is ready.", flush=True)
 
         desktop = subprocess.run(

@@ -10,11 +10,10 @@ import pytest
 
 from tools.start_desktop import (
     LauncherError,
-    ServiceState,
     backend_command,
     backend_environment,
+    is_funyi_ready,
     prerequisite_errors,
-    probe_service,
     start_backend_if_needed,
     stop_owned_process,
     wait_for_backend,
@@ -35,7 +34,7 @@ class FakeContext:
 class FakeResponse:
     status = 200
 
-    def __init__(self, payload: dict[str, str]) -> None:
+    def __init__(self, payload: dict[str, object]) -> None:
         self.payload = payload
 
     def read(self, limit: int) -> bytes:
@@ -44,8 +43,14 @@ class FakeResponse:
 
 
 class FakeProcess:
-    def __init__(self, polls: list[int | None] | None = None) -> None:
+    def __init__(
+        self,
+        polls: list[int | None] | None = None,
+        *,
+        pid: int = 4321,
+    ) -> None:
         self._polls = list(polls or [None])
+        self.pid = pid
         self.terminate_calls = 0
         self.kill_calls = 0
         self.wait_calls: list[float | None] = []
@@ -193,11 +198,14 @@ def test_backend_command_preserves_service_defaults_and_common_opt_ins(
     assert backend_command(
         tmp_path,
         python_executable="/venv/bin/python",
+        instance_id="launch-123",
         allow_cpu=True,
         no_translation=True,
     ) == [
         "/venv/bin/python",
         str(tmp_path / "realtime_server.py"),
+        "--instance-id",
+        "launch-123",
         "--allow-cpu",
         "--no-translation",
     ]
@@ -213,52 +221,53 @@ def test_windows_backend_environment_preserves_explicit_compile_settings() -> No
     }
 
 
-def test_probe_service_distinguishes_available_ready_and_occupied_ports(
+def test_funyi_readiness_probe_only_accepts_the_funyi_health_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import tools.start_desktop as launcher
-
-    def unavailable(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise ConnectionRefusedError("connection refused")
-
-    monkeypatch.setattr(launcher.socket, "create_connection", unavailable)
-    assert probe_service() is ServiceState.AVAILABLE
 
     def denied(*args: object, **kwargs: object) -> object:
         del args, kwargs
         raise PermissionError("socket access denied")
 
-    monkeypatch.setattr(launcher.socket, "create_connection", denied)
-    assert probe_service() is ServiceState.OCCUPIED
-
     monkeypatch.setattr(
-        launcher.socket,
-        "create_connection",
-        lambda *args, **kwargs: FakeContext(),
+        launcher.urllib.request,
+        "urlopen",
+        denied,
     )
+    assert not is_funyi_ready()
+
     monkeypatch.setattr(
         launcher.urllib.request,
         "urlopen",
         lambda *args, **kwargs: FakeContext(
-            FakeResponse({"status": "ok", "service": "funyi"})
+            FakeResponse(
+                {
+                    "status": "ok",
+                    "service": "funyi",
+                    "pid": 57876,
+                    "instance_id": "launch-123",
+                }
+            )
         ),
     )
-    assert probe_service() is ServiceState.READY
+    assert is_funyi_ready()
+    assert is_funyi_ready(expected_instance_id="launch-123")
+    assert not is_funyi_ready(expected_instance_id="another-launch")
 
     monkeypatch.setattr(
         launcher.urllib.request,
         "urlopen",
         lambda *args, **kwargs: FakeContext(FakeResponse({"status": "ok"})),
     )
-    assert probe_service() is ServiceState.OCCUPIED
+    assert not is_funyi_ready()
 
     monkeypatch.setattr(
         launcher.urllib.request,
         "urlopen",
         lambda *args, **kwargs: FakeContext(FakeResponse({"service": "other"})),
     )
-    assert probe_service() is ServiceState.OCCUPIED
+    assert not is_funyi_ready()
 
 
 def test_start_backend_reuses_a_healthy_service_without_ownership() -> None:
@@ -270,7 +279,7 @@ def test_start_backend_reuses_a_healthy_service_without_ownership() -> None:
         return FakeProcess()
 
     process = start_backend_if_needed(
-        ServiceState.READY,
+        True,
         command=["python", "realtime_server.py"],
         cwd=Path("/repo"),
         env={},
@@ -284,7 +293,7 @@ def test_start_backend_reuses_a_healthy_service_without_ownership() -> None:
 def test_start_backend_does_not_silently_ignore_explicit_profile_options() -> None:
     with pytest.raises(LauncherError, match="profile options cannot be applied"):
         start_backend_if_needed(
-            ServiceState.READY,
+            True,
             command=["python", "realtime_server.py", "--no-translation"],
             cwd=Path("/repo"),
             env={},
@@ -292,23 +301,74 @@ def test_start_backend_does_not_silently_ignore_explicit_profile_options() -> No
         )
 
 
-def test_start_backend_rejects_an_occupied_non_funyi_port() -> None:
-    with pytest.raises(LauncherError, match="Port 8000 is already in use"):
-        start_backend_if_needed(
-            ServiceState.OCCUPIED,
-            command=["python", "realtime_server.py"],
-            cwd=Path("/repo"),
-            env={},
-        )
+def test_start_backend_attempts_launch_when_no_ready_funyi_is_detected() -> None:
+    process = FakeProcess()
+
+    started = start_backend_if_needed(
+        False,
+        command=["python", "realtime_server.py"],
+        cwd=Path("/repo"),
+        env={},
+        popen=lambda *args, **kwargs: process,
+    )
+
+    assert started is process
 
 
 def test_wait_for_backend_returns_after_health_becomes_ready() -> None:
-    states = iter([ServiceState.AVAILABLE, ServiceState.READY])
+    states = iter([False, True])
+    now = [0.0]
+    probed_instance_ids: list[str] = []
+
+    def probe(expected_instance_id: str) -> bool:
+        probed_instance_ids.append(expected_instance_id)
+        return next(states)
+
+    wait_for_backend(
+        FakeProcess(pid=4321),
+        instance_id="launch-123",
+        probe=probe,
+        timeout_sec=10,
+        poll_interval_sec=0.5,
+        monotonic=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+
+    assert now[0] == 0.5
+    assert probed_instance_ids == ["launch-123", "launch-123"]
+
+
+def test_wait_for_backend_accepts_wrapped_python_process_for_same_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tools.start_desktop as launcher
+
+    payloads = iter(
+        [
+            {
+                "status": "ok",
+                "service": "funyi",
+                "pid": 57876,
+                "instance_id": "another-launch",
+            },
+            {
+                "status": "ok",
+                "service": "funyi",
+                "pid": 57876,
+                "instance_id": "launch-123",
+            },
+        ]
+    )
+    monkeypatch.setattr(
+        launcher.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: FakeContext(FakeResponse(next(payloads))),
+    )
     now = [0.0]
 
     wait_for_backend(
-        FakeProcess(),
-        probe=lambda: next(states),
+        FakeProcess(pid=8344),
+        instance_id="launch-123",
         timeout_sec=10,
         poll_interval_sec=0.5,
         monotonic=lambda: now[0],
@@ -319,10 +379,14 @@ def test_wait_for_backend_returns_after_health_becomes_ready() -> None:
 
 
 def test_wait_for_backend_reports_early_process_exit() -> None:
+    def unexpected_probe(expected_instance_id: str) -> bool:
+        raise AssertionError(f"probed exited launch {expected_instance_id}")
+
     with pytest.raises(LauncherError, match="exit code 7"):
         wait_for_backend(
             FakeProcess([7]),
-            probe=lambda: ServiceState.AVAILABLE,
+            instance_id="launch-123",
+            probe=unexpected_probe,
             timeout_sec=10,
             poll_interval_sec=0.5,
         )
@@ -334,7 +398,8 @@ def test_wait_for_backend_reports_timeout() -> None:
     with pytest.raises(LauncherError, match="did not become ready within 1 seconds"):
         wait_for_backend(
             FakeProcess(),
-            probe=lambda: ServiceState.AVAILABLE,
+            instance_id="launch-123",
+            probe=lambda expected_instance_id: False,
             timeout_sec=1,
             poll_interval_sec=0.5,
             monotonic=lambda: now[0],
@@ -392,11 +457,12 @@ def test_run_starts_waits_launches_and_stops_an_owned_backend(
     import tools.start_desktop as launcher
 
     process = FakeProcess()
-    states = iter([ServiceState.AVAILABLE, ServiceState.AVAILABLE])
+    states = iter([False, False])
     events: list[str] = []
 
     monkeypatch.setattr(launcher, "prerequisite_errors", lambda: [])
-    monkeypatch.setattr(launcher, "probe_service", lambda: next(states))
+    monkeypatch.setattr(launcher, "is_funyi_ready", lambda: next(states))
+    monkeypatch.setattr(launcher, "_new_instance_id", lambda: "launch-123")
     monkeypatch.setattr(
         launcher,
         "_install_desktop_dependencies",
@@ -404,7 +470,7 @@ def test_run_starts_waits_launches_and_stops_an_owned_backend(
     )
 
     def start(
-        state: ServiceState,
+        ready: bool,
         *,
         command: list[str],
         cwd: Path,
@@ -412,7 +478,8 @@ def test_run_starts_waits_launches_and_stops_an_owned_backend(
         reuse_ready: bool,
     ) -> FakeProcess:
         del cwd, env
-        assert state is ServiceState.AVAILABLE
+        assert not ready
+        assert command[2:4] == ["--instance-id", "launch-123"]
         assert command[-1] == "--no-translation"
         assert not reuse_ready
         events.append("start")
@@ -422,10 +489,11 @@ def test_run_starts_waits_launches_and_stops_an_owned_backend(
     monkeypatch.setattr(
         launcher,
         "wait_for_backend",
-        lambda child, *, timeout_sec: events.append(
-            f"wait:{child is process}:{timeout_sec:g}"
+        lambda child, *, instance_id, timeout_sec: events.append(
+            f"wait:{child is process}:{instance_id}:{timeout_sec:g}"
         ),
     )
+
     monkeypatch.setattr(
         launcher.subprocess,
         "run",
@@ -446,23 +514,26 @@ def test_run_starts_waits_launches_and_stops_an_owned_backend(
     assert events == [
         "install",
         "start",
-        "wait:True:12",
+        "wait:True:launch-123:12",
         "desktop",
         "stop:True",
     ]
 
 
-def test_doctor_reports_an_available_backend_port(
+def test_doctor_defers_port_ownership_to_backend_startup(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     import tools.start_desktop as launcher
 
     monkeypatch.setattr(launcher, "prerequisite_errors", lambda: [])
-    monkeypatch.setattr(launcher, "probe_service", lambda: ServiceState.AVAILABLE)
+    monkeypatch.setattr(launcher, "is_funyi_ready", lambda: False)
 
     assert launcher.run(["--doctor"]) == 0
-    assert "[ok] Port 8000 is available" in capsys.readouterr().out
+    assert (
+        "Port ownership will be verified when the backend starts"
+        in capsys.readouterr().out
+    )
 
 
 def test_main_reports_process_launch_errors_without_a_traceback(

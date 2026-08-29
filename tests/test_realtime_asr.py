@@ -8,11 +8,12 @@ import logging
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import wave
 
 import numpy as np
@@ -715,6 +716,17 @@ class TestRealtimeServerCli:
         assert args.vad_mode == "firered-stream-vad"
         assert args.firered_vad_model_dir == "third_party/firered-stream-vad-onnx"
         assert args.firered_vad_onnx_threads == 4
+        assert args.instance_id is None
+
+    def test_launcher_instance_id_is_forwarded_to_the_service(self) -> None:
+        with patch.object(
+            sys,
+            "argv",
+            ["realtime_server.py", "--instance-id", "launch-123"],
+        ):
+            args = _parse_args()
+
+        assert args.instance_id == "launch-123"
 
     def test_no_translation_disables_translation(self) -> None:
         with patch.object(sys, "argv", ["realtime_server.py", "--no-translation"]):
@@ -806,6 +818,8 @@ class TestRealtimeServerCli:
                     "asr-model",
                     "--timestamp-model",
                     "timestamp-model",
+                    "--port",
+                    "0",
                 ],
             ),
             patch(
@@ -819,6 +833,76 @@ class TestRealtimeServerCli:
 
         assert events == ["preflight"]
 
+    def test_main_reserves_port_before_preflight_or_model_setup(self) -> None:
+        events: list[str] = []
+
+        def unexpected_model_setup(*_args: Any, **_kwargs: Any) -> None:
+            events.append("model_setup")
+            raise AssertionError("model setup ran before listener reservation")
+
+        def unexpected_preflight(**_kwargs: Any) -> None:
+            events.append("preflight")
+            raise AssertionError("VAD preflight ran before listener reservation")
+
+        with socket.create_server(("127.0.0.1", 0)) as occupied:
+            port = occupied.getsockname()[1]
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["realtime_server.py", "--port", str(port)],
+                ),
+                patch(
+                    "realtime_server._build_model_load",
+                    side_effect=unexpected_model_setup,
+                ),
+                patch(
+                    "realtime_server._preflight_speech_gate",
+                    side_effect=unexpected_preflight,
+                ),
+                pytest.raises(SystemExit) as exit_info,
+            ):
+                main()
+
+        assert exit_info.value.code == 2
+        assert events == []
+
+    def test_reserved_listener_excludes_competitors_and_releases_port(self) -> None:
+        import realtime_server
+
+        listener = realtime_server._reserve_server_socket("127.0.0.1", 0)
+        port = listener.getsockname()[1]
+        try:
+            with pytest.raises(OSError):
+                realtime_server._reserve_server_socket("127.0.0.1", port)
+        finally:
+            listener.close()
+
+        with realtime_server._reserve_server_socket("127.0.0.1", port):
+            pass
+
+    def test_service_hands_the_reserved_listener_to_uvicorn(self) -> None:
+        import realtime_server
+
+        app = object()
+        listener = object()
+        config = object()
+        server = SimpleNamespace(started=True, run=Mock())
+
+        with (
+            patch("uvicorn.Config", return_value=config),
+            patch("uvicorn.Server", return_value=server),
+        ):
+            realtime_server._serve_app(
+                app,
+                listener=listener,
+                host="127.0.0.1",
+                port=8000,
+                log_level=logging.INFO,
+            )
+
+        server.run.assert_called_once_with(sockets=[listener])
+
     def test_main_does_not_report_cpu_mode_for_explicit_mlx_backend(self) -> None:
         with (
             patch.object(
@@ -829,6 +913,8 @@ class TestRealtimeServerCli:
                     "--backend",
                     "mlx",
                     "--allow-cpu",
+                    "--port",
+                    "0",
                 ],
             ),
             patch("realtime_server._LOGGER.warning") as warning,
@@ -854,7 +940,7 @@ class TestRealtimeServerCli:
             patch.object(
                 sys,
                 "argv",
-                ["realtime_server.py", "--allow-cpu"],
+                ["realtime_server.py", "--allow-cpu", "--port", "0"],
             ),
             patch("realtime_server._prefer_mlx", return_value=True),
             patch("realtime_server._LOGGER.warning") as warning,

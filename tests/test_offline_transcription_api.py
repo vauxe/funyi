@@ -5,6 +5,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -67,7 +68,26 @@ async def test_healthz_identifies_the_funyi_service() -> None:
     assert json.loads(bytes(response["body"]).decode("utf-8")) == {
         "status": "ok",
         "service": "funyi",
+        "pid": os.getpid(),
     }
+
+
+@pytest.mark.asyncio
+async def test_healthz_identifies_the_launcher_instance() -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        app = build_app(
+            model=object(),
+            asr_executor=executor,
+            instance_id="launch-123",
+        )
+        response = await asgi_request(app, "/healthz", method="GET")
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    assert json.loads(bytes(response["body"]).decode("utf-8"))["instance_id"] == (
+        "launch-123"
+    )
 
 
 @pytest.mark.asyncio

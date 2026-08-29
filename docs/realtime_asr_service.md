@@ -12,7 +12,9 @@ in `@docs/realtime_translation_design.md`.
 
 The service exposes:
 
-- `GET /healthz` -> `{"status":"ok","service":"funyi"}`
+- `GET /healthz` -> `{"status":"ok","service":"funyi","pid":12345}`. The
+  source desktop launcher also supplies an opaque `instance_id` so it can identify
+  the backend from the same launch across platform process wrappers.
 - `POST /api/transcriptions` for one-shot local file transcription.
 - `POST /api/transcriptions/stream` for incremental local file transcription.
 - `WS /ws/asr` for one active local realtime session.

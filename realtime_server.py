@@ -8,8 +8,10 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import socket
 import sys
 import tempfile
 import time
@@ -97,6 +99,7 @@ _SERVICE_DEBUG_PCM_SUMMARY_INTERVAL_MS = 1000
 _SERVICE_TRANSLATION_MAX_NEW_TOKENS = 256
 _SERVICE_TRANSLATION_PREVIEW_DEBOUNCE_MS = 700
 _SERVICE_TRANSLATION_PREWARM_TARGET_LANGUAGES = ("Chinese", "English")
+_SERVICE_LISTEN_BACKLOG = 2048
 _SERVICE_TRANSLATION_PREWARM_TEXTS = (
     "你好。",
     "这个地方我先试一下。",
@@ -359,6 +362,7 @@ def build_app(
     *,
     model: Any,
     asr_executor: ThreadPoolExecutor,
+    instance_id: str | None = None,
     timestamp_actor: TimestampModelActor | None = None,
     timestamp_config: RealtimeTimestampConfig | None = None,
     translation_actor: TranslationModelActor | None = None,
@@ -405,8 +409,15 @@ def build_app(
     active_session = _ActiveSessionGuard()
 
     @app.get("/healthz")
-    async def healthz() -> dict[str, str]:
-        return {"status": "ok", "service": "funyi"}
+    async def healthz() -> dict[str, str | int]:
+        payload: dict[str, str | int] = {
+            "status": "ok",
+            "service": "funyi",
+            "pid": os.getpid(),
+        }
+        if instance_id is not None:
+            payload["instance_id"] = instance_id
+        return payload
 
     def error_response(code: str, message: str, status_code: int) -> Any:
         return JSONResponse(
@@ -1939,6 +1950,7 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--instance-id", default=None, help=argparse.SUPPRESS)
     parser.add_argument(
         "--log-level",
         default="info",
@@ -2158,6 +2170,49 @@ def _uvicorn_log_level(service_log_level: int) -> str:
     if int(service_log_level) <= logging.DEBUG:
         return "info"
     return logging.getLevelName(service_log_level).lower()
+
+
+def _reserve_server_socket(host: str, port: int) -> socket.socket:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    listener = socket.create_server(
+        (host, port),
+        family=family,
+        backlog=_SERVICE_LISTEN_BACKLOG,
+    )
+    try:
+        listener.set_inheritable(False)
+    except Exception:
+        listener.close()
+        raise
+    return listener
+
+
+def _serve_app(
+    app: Any,
+    *,
+    listener: socket.socket,
+    host: str,
+    port: int,
+    log_level: int,
+) -> None:
+    try:
+        import uvicorn
+    except ImportError as exc:
+        raise RuntimeError(
+            "Install service dependencies with: uv sync --python 3.12"
+        ) from exc
+
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        ws_ping_interval=None,
+        log_level=_uvicorn_log_level(log_level),
+    )
+    server = uvicorn.Server(config)
+    server.run(sockets=[listener])
+    if not server.started:
+        raise RuntimeError("Funyi ASGI server failed to start.")
 
 
 def _prefer_mlx() -> bool:
@@ -2699,11 +2754,14 @@ def _load_on_thread(
     return ex.submit(build).result(), ex
 
 
-def main() -> None:
+def _run_service(
+    args: argparse.Namespace,
+    *,
+    log_level: int,
+    listener: socket.socket,
+) -> None:
     from qwen3_asr_runtime import Qwen3ASRModel
 
-    args = _parse_args()
-    log_level = _configure_logging(args.log_level)
     args.backend = _resolve_service_backend(args.backend, allow_cpu=args.allow_cpu)
     if _cpu_mode(args) and args.translation_model:
         _LOGGER.warning(
@@ -2800,6 +2858,7 @@ def main() -> None:
     app = build_app(
         model=model,
         asr_executor=asr_executor,
+        instance_id=args.instance_id,
         timestamp_actor=timestamp_actor,
         timestamp_config=timestamp_config,
         translation_actor=translation_actor,
@@ -2811,25 +2870,43 @@ def main() -> None:
     )
 
     try:
-        import uvicorn
-    except ImportError as exc:
-        raise RuntimeError(
-            "Install service dependencies with: uv sync --python 3.12"
-        ) from exc
-
-    try:
-        uvicorn.run(
+        _serve_app(
             app,
+            listener=listener,
             host=args.host,
             port=args.port,
-            ws_ping_interval=None,
-            log_level=_uvicorn_log_level(log_level),
+            log_level=log_level,
         )
     finally:
         for ex in (translation_executor, timestamp_executor):
             if ex is not None:
                 ex.shutdown(wait=False, cancel_futures=True)
         asr_executor.shutdown(wait=True, cancel_futures=False)
+
+
+def main() -> None:
+    args = _parse_args()
+    log_level = _configure_logging(args.log_level)
+    try:
+        listener = _reserve_server_socket(args.host, args.port)
+    except OSError as exc:
+        _LOGGER.error(
+            "Funyi could not listen on %s:%d: %s",
+            args.host,
+            args.port,
+            exc,
+        )
+        raise SystemExit(2) from None
+
+    _LOGGER.info(
+        "Reserved Funyi listener host=%s port=%d before model initialization",
+        args.host,
+        listener.getsockname()[1],
+    )
+    try:
+        _run_service(args, log_level=log_level, listener=listener)
+    finally:
+        listener.close()
 
 
 if __name__ == "__main__":

@@ -20,8 +20,10 @@ does not install a packaged application.
 ## Contract
 
 - Support Windows and macOS source checkouts only.
-- Fail early with an actionable prerequisite or port error.
+- Fail early with actionable prerequisite errors.
 - Reuse a healthy Funyi backend; never stop a process the launcher did not start.
+- Otherwise start the backend, which reserves port 8000 before model initialization.
+- Accept startup readiness only from the child process owned by the launcher.
 - Run frozen pnpm install before launch; pnpm decides whether anything changed.
 - Preserve backend defaults unless the user passes an explicit option.
 
