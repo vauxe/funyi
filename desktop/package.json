@@ -7,7 +7,7 @@
   "type": "module",
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
-    "dev": "tauri dev",
+    "dev": "node scripts/run-desktop.mjs",
     "build": "tauri build",
     "lint": "biome lint --diagnostic-level=warn --error-on-warnings . && cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings",
     "lint:ui": "biome lint --diagnostic-level=warn --error-on-warnings .",

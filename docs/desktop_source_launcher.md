@@ -25,6 +25,8 @@ does not install a packaged application.
 - Otherwise start the backend, which reserves port 8000 before model initialization.
 - Accept startup readiness only from the child process owned by the launcher.
 - Run frozen pnpm install before launch; pnpm decides whether anything changed.
+- Build and embed `ui/dist` before the Cargo launch; do not depend on a loopback
+  frontend server.
 - Preserve backend defaults unless the user passes an explicit option.
 
 ## Verify

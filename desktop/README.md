@@ -40,6 +40,10 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm run dev
 ```
 
+The `dev` script builds `ui/dist` and launches the debug application directly
+through Cargo. The window loads embedded assets and does not require a separate
+loopback frontend server.
+
 Connect to:
 
 ```text
