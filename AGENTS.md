@@ -55,11 +55,11 @@ validated single-user profile by default.
   W8A16 is OFF for streaming: its fp32 Triton GEMM slows
   multi-token prefill ~3x at equal CER (streaming is prefill-bound). W8A16 stays
   opt-in for the decode-bound offline path.
-- Translation defaults to `tencent/Hy-MT3-1.8B` with greedy decode.
-  CUDA uses fixed-mask decode, fused RMSNorm and W8A16 on gate/up when Triton is
-  available.
-- ASR W8A16 means fused qkv/gate_up only. HY-MT W8A16 means gate/up
-  projections only.
+- Translation defaults to `tencent/Hy-MT3-1.8B` with unquantized BF16
+  weights and greedy decode on CUDA. On SM120, the native graph uses lossless
+  weight packing for single-request decode. The service translates one unit
+  at a time. W8A16 requires explicit opt-in.
+- ASR W8A16 means fused qkv/gate_up only.
 
 ## Important Paths
 
@@ -71,6 +71,7 @@ validated single-user profile by default.
   forced aligner timestamp head
 - `qwen3_asr_runtime/mlx_hunyuan/`: ground-up MLX Hunyuan decoder for HY-MT translation
 - `qwen3_asr_runtime/mlx_translation.py`: MLX HY-MT translator (`--backend mlx`)
+- `qwen3_asr_runtime/translation_cuda.py`: SM120 HY-MT kernels and CUDA Graphs
 - `qwen3_asr_runtime/mlx_forced_aligner.py`: MLX forced-aligner backend (`--backend mlx`)
 - `qwen3_asr_runtime/hf_qwen3_asr/`: local HF model/config/processor
 - `qwen3_asr_runtime/decode_runtime.py`: CUDA graph decode loop

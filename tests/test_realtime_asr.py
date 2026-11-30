@@ -705,9 +705,8 @@ class TestRealtimeServerCli:
         assert args.translation_model == "tencent/Hy-MT3-1.8B"
         assert args.translation_preview
         assert args.translation_stable_timeout_ms == 30000
-        assert args.translation_stable_batch_size == 1
         assert args.translation_prewarm_target_language is None
-        assert args.translation_w8a16 is None
+        assert not args.translation_w8a16
         assert args.translation_fused_rmsnorm is None
         assert args.log_level == "info"
         assert not args.save_debug_audio
@@ -1122,20 +1121,6 @@ class TestRealtimeServerCli:
             assert wav.getnframes() == 3
             assert wav.readframes(3) == b"\x00\x00\xff\x7f\x00\x80"
 
-    def test_translation_stable_batch_size_can_be_configured(self) -> None:
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "realtime_server.py",
-                "--model",
-                "model",
-                "--translation-stable-batch-size",
-                "4",
-            ],
-        ):
-            assert _parse_args().translation_stable_batch_size == 4
-
     def test_translation_prewarm_targets_default_and_normalize(self) -> None:
         assert _translation_prewarm_target_languages(None) == ("Chinese", "English")
         assert _translation_prewarm_target_languages(
@@ -1231,18 +1216,13 @@ class TestRealtimeServerCli:
             actor,  # type: ignore[arg-type]
             TranslationServiceConfig(
                 max_new_tokens=16,
-                stable_batch_size=2,
                 prewarm_target_languages=("Chinese", "English"),
             ),
         )
 
-        assert [
-            (call["target_language"], call["batch_size"]) for call in actor.calls
-        ] == [
-            ("Chinese", 1),
-            ("Chinese", 2),
-            ("English", 1),
-            ("English", 2),
+        assert [call["target_language"] for call in actor.calls] == [
+            "Chinese",
+            "English",
         ]
         assert all(call["source_language"] == "" for call in actor.calls)
         assert all(call["max_new_tokens"] == 16 for call in actor.calls)
@@ -1614,7 +1594,6 @@ class TestRealtimeServerCli:
         translator = object()
         with (
             patch("realtime_server._torch_cuda_available", return_value=False),
-            patch("realtime_server._triton_available", return_value=False),
             patch(
                 "realtime_server.HYMTTranslator", return_value=translator
             ) as translator_class,
@@ -1650,7 +1629,6 @@ class TestRealtimeServerCli:
         translator = object()
         with (
             patch("realtime_server._torch_cuda_available", return_value=False),
-            patch("realtime_server._triton_available", return_value=False),
             patch(
                 "realtime_server.HYMTTranslator", return_value=translator
             ) as translator_class,
@@ -1662,8 +1640,9 @@ class TestRealtimeServerCli:
         assert kwargs["device"] == "cpu"
         assert not kwargs["w8a16"]
 
-    def test_translation_build_defaults_to_cuda_profile_when_cuda_available(
-        self,
+    @pytest.mark.parametrize("enable_w8a16", (False, True))
+    def test_translation_build_uses_bf16_on_cuda_unless_w8a16_requested(
+        self, enable_w8a16: bool
     ) -> None:
         with patch.object(
             sys,
@@ -1674,6 +1653,7 @@ class TestRealtimeServerCli:
                 "model",
                 "--translation-model",
                 "local/hymt",
+                *(["--translation-w8a16"] if enable_w8a16 else []),
             ],
         ):
             args = _parse_args()
@@ -1681,7 +1661,6 @@ class TestRealtimeServerCli:
         translator = object()
         with (
             patch("realtime_server._torch_cuda_available", return_value=True),
-            patch("realtime_server._triton_available", return_value=True),
             patch(
                 "realtime_server.HYMTTranslator", return_value=translator
             ) as translator_class,
@@ -1693,40 +1672,7 @@ class TestRealtimeServerCli:
         kwargs = translator_class.call_args.kwargs
         assert kwargs["device"] == "cuda:0"
         assert kwargs["dtype"] is None
-        assert kwargs["w8a16"]
-        assert kwargs["fused_rmsnorm"]
-
-    def test_translation_build_disables_default_w8a16_when_triton_is_missing(
-        self,
-    ) -> None:
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "realtime_server.py",
-                "--model",
-                "model",
-                "--translation-model",
-                "local/hymt",
-            ],
-        ):
-            args = _parse_args()
-
-        translator = object()
-        with (
-            patch("realtime_server._torch_cuda_available", return_value=True),
-            patch("realtime_server._triton_available", return_value=False),
-            patch(
-                "realtime_server.HYMTTranslator", return_value=translator
-            ) as translator_class,
-        ):
-            built_translator, config = _build_translation(args)
-
-        assert built_translator is translator
-        assert config is not None
-        kwargs = translator_class.call_args.kwargs
-        assert kwargs["device"] == "cuda:0"
-        assert not kwargs["w8a16"]
+        assert kwargs["w8a16"] is enable_w8a16
         assert kwargs["fused_rmsnorm"]
 
     def test_aligner_build_allows_explicit_cpu_profile_for_diagnostics(self) -> None:

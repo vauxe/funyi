@@ -163,8 +163,7 @@ def _parse_args() -> argparse.Namespace:
         "--w8a16",
         action=argparse.BooleanOptionalAction,
         default=DEFAULT_HYMT_W8A16,
-        help="Weight-only int8 on gate/up linears. Defaults to the runtime profile; "
-        "use --no-w8a16 for bf16/fp16 ablations.",
+        help="Enable optional weight-only int8. The default preserves the original weights.",
     )
     parser.add_argument(
         "--fused-rmsnorm",

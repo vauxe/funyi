@@ -30,7 +30,6 @@ class FakeTranslator:
         self.failures = set(failures or set())
         self.empty_outputs = set(empty_outputs or set())
         self.calls: list[str] = []
-        self.batch_calls: list[list[str]] = []
 
     def translate(
         self,
@@ -49,18 +48,6 @@ class FakeTranslator:
         if text in self.empty_outputs:
             return ""
         return f"{target_language}:{text}"
-
-    def translate_batch(
-        self,
-        texts: list[str],
-        *,
-        target_language: str,
-        source_language: str = "",
-        max_new_tokens: int | None = None,
-    ) -> list[str]:
-        del source_language, max_new_tokens
-        self.batch_calls.append(list(texts))
-        return [self.translate(text, target_language=target_language) for text in texts]
 
 
 class BlockingTextTranslator:
@@ -180,7 +167,6 @@ async def make_translation_runtime(translation_actor):
         preview_enabled: bool = True,
         preview_debounce_ms: int = 0,
         preview_timeout_ms: int = 1000,
-        stable_batch_size: int = 1,
     ) -> tuple[RealtimeTranslationRuntime, asyncio.Queue[dict[str, object]]]:
         queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
         actor = translation_actor(translator)
@@ -192,7 +178,6 @@ async def make_translation_runtime(translation_actor):
                 preview_enabled=preview_enabled,
                 preview_debounce_ms=preview_debounce_ms,
                 preview_timeout_ms=preview_timeout_ms,
-                stable_batch_size=stable_batch_size,
             ),
             event_queue=queue,
         )
@@ -388,14 +373,13 @@ class TestRealtimeTranslationRuntime:
             "seg_000002",
         ]
 
-    async def test_stable_batch_mode_preserves_order(
+    async def test_stable_queue_translates_one_job_at_a_time_in_order(
         self, make_translation_runtime
     ) -> None:
         translator = FakeTranslator()
         runtime, queue = await make_translation_runtime(
             translator,
             preview_enabled=False,
-            stable_batch_size=3,
         )
         await runtime.accept_source_event(
             transcript_update(
@@ -415,7 +399,7 @@ class TestRealtimeTranslationRuntime:
             await get_event(queue),
         ]
 
-        assert translator.batch_calls == [["one", "two", "three"]]
+        assert translator.calls == ["one", "two", "three"]
         assert [event["source_segment_id"] for event in events] == [
             "seg_000001",
             "seg_000002",
@@ -427,14 +411,13 @@ class TestRealtimeTranslationRuntime:
             "English:three",
         ]
 
-    async def test_stable_batch_mode_reports_empty_items_individually(
+    async def test_stable_queue_reports_empty_results_individually(
         self, make_translation_runtime
     ) -> None:
         translator = FakeTranslator(empty_outputs={"two"})
         runtime, queue = await make_translation_runtime(
             translator,
             preview_enabled=False,
-            stable_batch_size=2,
         )
         await runtime.start()
         await runtime.accept_source_event(
@@ -456,40 +439,6 @@ class TestRealtimeTranslationRuntime:
         ]
         assert events[0]["text"] == "English:one"
         assert events[1]["code"] == "failed"
-
-    async def test_stable_batch_mode_splits_source_languages(
-        self, make_translation_runtime
-    ) -> None:
-        translator = FakeTranslator()
-        runtime, queue = await make_translation_runtime(
-            translator,
-            preview_enabled=False,
-            stable_batch_size=3,
-        )
-        second = stable_segment(2, "two")
-        third = stable_segment(3, "three")
-        second["language"] = "Japanese"
-        third["language"] = "Japanese"
-
-        await runtime.accept_source_event(
-            transcript_update(
-                1, stable_appends=[stable_segment(1, "one"), second, third]
-            )
-        )
-        await runtime.start()
-        events = [
-            await get_event(queue),
-            await get_event(queue),
-            await get_event(queue),
-        ]
-
-        assert translator.batch_calls == [["two", "three"]]
-        assert translator.calls == ["one", "two", "three"]
-        assert [event["source_segment_id"] for event in events] == [
-            "seg_000001",
-            "seg_000002",
-            "seg_000003",
-        ]
 
     async def test_stable_translation_groups_mid_sentence_source_segments(
         self,
@@ -866,6 +815,31 @@ class TestRealtimeTranslationRuntime:
 
         await assert_no_event(queue, timeout=0.05)
 
+    async def test_cancelled_debounce_does_not_delay_stable_translation(
+        self, make_translation_runtime
+    ) -> None:
+        translator = FakeTranslator()
+        runtime, queue = await make_translation_runtime(
+            translator, preview_debounce_ms=700
+        )
+        await runtime.start()
+        await runtime.accept_source_event(
+            transcript_update(
+                1,
+                partial={"text": "draft", "language": "Chinese"},
+            )
+        )
+        await asyncio.sleep(0)
+        assert runtime._running_job_kind == "preview"
+
+        await runtime.accept_source_event(
+            transcript_update(2, stable_appends=[stable_segment(1, "stable")])
+        )
+
+        event = await get_event(queue, timeout=0.25)
+        assert event["type"] == "translation_stable"
+        assert translator.calls == ["stable"]
+
     async def test_preview_is_visible_before_normal_stable_backlog_and_history_still_drains(
         self,
         make_translation_runtime,
@@ -1089,6 +1063,27 @@ class TestRealtimeTranslationRuntime:
         assert event["type"] == "translation_stable"
         assert event["source_segment_id"] == "seg_000001"
 
+    async def test_model_actor_translates_list_items_individually(
+        self, translation_actor
+    ) -> None:
+        translator = FakeTranslator(failures={"second"})
+        actor = translation_actor(translator)
+
+        results = await actor.translate_batch(
+            ["first", "second", "third"],
+            target_language="English",
+            source_language="Chinese",
+            max_new_tokens=16,
+            timeout_sec=None,
+        )
+
+        assert translator.calls == ["first", "second", "third"]
+        assert results == [
+            ("English:first", None),
+            (None, "failed"),
+            ("English:third", None),
+        ]
+
     async def test_model_actor_serializes_concurrent_translate_calls(
         self, translation_actor
     ) -> None:
@@ -1282,6 +1277,36 @@ class TestRealtimeTranslationRuntime:
         assert second == []
         assert len(third) == 1
         assert translator.warmups == [("English", 2), ("Japanese", 1)]
+
+    async def test_model_actor_warmup_once_coalesces_concurrent_requests(
+        self, translation_actor
+    ) -> None:
+        calls = []
+
+        class WarmupTranslator(FakeTranslator):
+            def warmup(self, texts, **kwargs):
+                calls.append(kwargs["target_language"])
+                time.sleep(0.05)
+                return list(texts)
+
+        actor = translation_actor(WarmupTranslator())
+        together = threading.Barrier(2)
+
+        def warm_target() -> list[object]:
+            together.wait(timeout=2)
+            return actor.warmup_once(
+                ["short"],
+                target_language="English",
+                source_language="Chinese",
+                max_new_tokens=16,
+                sync_cuda=False,
+            )
+
+        results = await asyncio.gather(
+            asyncio.to_thread(warm_target), asyncio.to_thread(warm_target)
+        )
+        assert sorted(map(len, results)) == [0, 1]
+        assert calls == ["English"]
 
     async def test_finish_waits_for_running_preview_model_call_before_stable_history(
         self,

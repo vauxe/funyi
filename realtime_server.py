@@ -148,7 +148,6 @@ class TranslationServiceConfig:
     preview_timeout_ms: int = 30_000
     stable_timeout_ms: int = 30_000
     max_new_tokens: int | None = None
-    stable_batch_size: int = 1
     prewarm_target_languages: tuple[str, ...] = (
         _SERVICE_TRANSLATION_PREWARM_TARGET_LANGUAGES
     )
@@ -160,8 +159,6 @@ class TranslationServiceConfig:
             raise ValueError("preview_timeout_ms must be > 0")
         if int(self.stable_timeout_ms) <= 0:
             raise ValueError("stable_timeout_ms must be > 0")
-        if int(self.stable_batch_size) <= 0:
-            raise ValueError("stable_batch_size must be > 0")
 
 
 class _ActiveSessionGuard:
@@ -1580,7 +1577,6 @@ def _translation_config_for_target(
         preview_debounce_ms=service_config.preview_debounce_ms,
         preview_timeout_ms=service_config.preview_timeout_ms,
         max_new_tokens=service_config.max_new_tokens,
-        stable_batch_size=service_config.stable_batch_size,
     )
 
 
@@ -2119,7 +2115,6 @@ def _parse_args() -> argparse.Namespace:
         "--translation-preview", action=argparse.BooleanOptionalAction, default=True
     )
     parser.add_argument("--translation-stable-timeout-ms", type=int, default=30_000)
-    parser.add_argument("--translation-stable-batch-size", type=int, default=1)
     parser.add_argument(
         "--translation-prewarm-target-language",
         action="append",
@@ -2133,10 +2128,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--translation-w8a16",
         action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Apply W8A16 to HY-MT gate/up linears. Enabled by default for the "
-        "CUDA translation profile when Triton is available; "
-        "pass --no-translation-w8a16 to disable.",
+        default=DEFAULT_HYMT_W8A16,
+        help="Enable W8A16 on supported CUDA translation models. "
+        "Defaults to BF16 without weight quantization. "
+        "Both weight formats support CUDA Graphs on SM120 with Triton.",
     )
     parser.add_argument(
         "--translation-fused-rmsnorm",
@@ -2353,14 +2348,6 @@ def _default_w8a16_flag(explicit: bool | None, *, uses_cuda: bool) -> bool:
     return bool(explicit)
 
 
-def _triton_available() -> bool:
-    try:
-        from qwen3_asr_runtime.quant_linears import triton
-    except Exception:
-        return False
-    return triton is not None
-
-
 def _resolve_service_backend(choice: str, *, allow_cpu: bool = False) -> str:
     """Resolve the one backend used by ASR, translation, and timestamps."""
     backend = str(choice or "auto").lower()
@@ -2438,7 +2425,6 @@ def _build_translation(
         preview_enabled=bool(args.translation_preview),
         stable_timeout_ms=int(args.translation_stable_timeout_ms),
         max_new_tokens=_SERVICE_TRANSLATION_MAX_NEW_TOKENS,
-        stable_batch_size=int(args.translation_stable_batch_size),
         prewarm_target_languages=_translation_prewarm_target_languages(
             args.translation_prewarm_target_language
         ),
@@ -2469,16 +2455,9 @@ def _build_translation(
         # CPU loads fp32: bf16/fp16 kernels are slow-to-unsupported on CPU. The
         # MLX branch above keeps its own bf16 default untouched.
         dtype = "float32"
-    if args.translation_w8a16 is None:
-        translation_w8a16 = (
-            DEFAULT_HYMT_W8A16 and translation_uses_cuda and _triton_available()
-        )
-    else:
-        # W8A16 is a CUDA Triton path; force it off on non-CUDA even if requested
-        # (it silently matches no modules there), mirroring the ASR --w8a16 gate.
-        translation_w8a16 = bool(args.translation_w8a16) and translation_uses_cuda
-        if args.translation_w8a16 and not translation_uses_cuda:
-            _LOGGER.warning("Ignoring --translation-w8a16: W8A16 needs a CUDA device.")
+    translation_w8a16 = args.translation_w8a16 and translation_uses_cuda
+    if args.translation_w8a16 and not translation_uses_cuda:
+        _LOGGER.warning("Ignoring --translation-w8a16: W8A16 needs a CUDA device.")
     translator = HYMTTranslator(
         model_path,
         device=translation_device,
@@ -2582,52 +2561,43 @@ def _prewarm_translation_target(
     target = str(target_language or "").strip()
     if not target:
         return
-    stable_batch_size = int(config.stable_batch_size)
-    batch_sizes = (1,) if stable_batch_size == 1 else (1, stable_batch_size)
-    for batch_size in batch_sizes:
-        started = time.perf_counter()
-        _LOGGER.info(
-            "Prewarming translation model target_language=%s batch_size=%d texts=%d",
-            target,
-            batch_size,
-            len(_SERVICE_TRANSLATION_PREWARM_TEXTS),
+    started = time.perf_counter()
+    _LOGGER.info(
+        "Prewarming translation model target_language=%s texts=%d",
+        target,
+        len(_SERVICE_TRANSLATION_PREWARM_TEXTS),
+    )
+    warmup_once = getattr(actor, "warmup_once", None)
+    warmup = warmup_once if warmup_once is not None else getattr(actor, "warmup", None)
+    if warmup is None:
+        raise RuntimeError(
+            "translation prewarm was requested but this actor does not support warmup"
         )
-        warmup_once = getattr(actor, "warmup_once", None)
-        warmup = (
-            warmup_once if warmup_once is not None else getattr(actor, "warmup", None)
-        )
-        if warmup is None:
-            raise RuntimeError(
-                "translation prewarm was requested but this actor does not support warmup"
-            )
-        warmup(
-            _SERVICE_TRANSLATION_PREWARM_TEXTS,
-            target_language=target,
-            source_language="",
-            max_new_tokens=config.max_new_tokens,
-            sync_cuda=True,
-            batch_size=batch_size,
-            **(
-                {
-                    "cache_key": (
-                        "service_translation_target",
-                        target,
-                        int(config.max_new_tokens)
-                        if config.max_new_tokens is not None
-                        else None,
-                        int(batch_size),
-                    )
-                }
-                if warmup_once is not None
-                else {}
-            ),
-        )
-        _LOGGER.info(
-            "Prewarmed translation model target_language=%s batch_size=%d wall_ms=%d",
-            target,
-            batch_size,
-            int(round((time.perf_counter() - started) * 1000)),
-        )
+    warmup(
+        _SERVICE_TRANSLATION_PREWARM_TEXTS,
+        target_language=target,
+        source_language="",
+        max_new_tokens=config.max_new_tokens,
+        sync_cuda=True,
+        **(
+            {
+                "cache_key": (
+                    "service_translation_target",
+                    target,
+                    int(config.max_new_tokens)
+                    if config.max_new_tokens is not None
+                    else None,
+                )
+            }
+            if warmup_once is not None
+            else {}
+        ),
+    )
+    _LOGGER.info(
+        "Prewarmed translation model target_language=%s wall_ms=%d",
+        target,
+        int(round((time.perf_counter() - started) * 1000)),
+    )
 
 
 async def _ensure_translation_target_prewarmed(

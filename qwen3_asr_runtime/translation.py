@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 import time
 from typing import Any, Iterable, Optional
@@ -12,7 +13,7 @@ DEFAULT_HYMT_MODEL = "tencent/Hy-MT3-1.8B"
 DEFAULT_HYMT_MAX_NEW_TOKENS = 512
 DEFAULT_HYMT_ATTN_IMPLEMENTATION = "sdpa"
 DEFAULT_HYMT_DECODE_BACKEND = "fixed_mask"
-DEFAULT_HYMT_W8A16 = True
+DEFAULT_HYMT_W8A16 = False
 DEFAULT_HYMT_FUSED_RMSNORM = True
 _HYMT_PROMPT_TEMPLATE = (
     "Translate the following segment into {target_language}, keeping the original format, "
@@ -95,19 +96,48 @@ class HYMTTranslator:
         _disable_noop_hymt_dynamic_rope(self.model)
         self.input_device = _infer_input_device(self.model)
         self.w8a16 = bool(w8a16)
+        self.fused_rmsnorm = bool(fused_rmsnorm)
         self.w8a16_patch_count = 0
-        if self.w8a16:
+        self._cuda_decoder = None
+        self._configure_cuda_decoder()
+        if self.w8a16 and self._cuda_decoder is None:
             from .quant_linears import patch_linears_w8a16
 
             self.w8a16_patch_count = patch_linears_w8a16(
                 self.model, suffixes=("gate_proj", "up_proj"), prefill_gemm="cublas"
             )
-        self.fused_rmsnorm = bool(fused_rmsnorm)
         self.fused_rmsnorm_patch_count = 0
         if self.fused_rmsnorm:
             from .fused_rmsnorm import patch_model_rmsnorms
 
             self.fused_rmsnorm_patch_count = patch_model_rmsnorms(self.model)
+
+    def _configure_cuda_decoder(self) -> None:
+        if (
+            self.input_device.type != "cuda"
+            or self.decode_backend != "fixed_mask"
+            or self.attn_implementation != "sdpa"
+        ):
+            return
+
+        from .quant_linears import triton
+
+        if triton is None:
+            return
+
+        from .translation_cuda import (
+            HunyuanCudaDecoder,
+            patch_hunyuan_cuda_linears,
+            supports_hunyuan_cuda,
+        )
+
+        if supports_hunyuan_cuda(self.model, self.input_device):
+            self.w8a16_patch_count = patch_hunyuan_cuda_linears(
+                self.model, w8a16=self.w8a16, fused_rmsnorm=self.fused_rmsnorm
+            )
+            self._cuda_decoder = HunyuanCudaDecoder(
+                self.model, self.generation_config.repetition_penalty
+            )
 
     def translate(
         self,
@@ -150,35 +180,14 @@ class HYMTTranslator:
         source_language: str = "",
         max_new_tokens: int | None = None,
         sync_cuda: bool = False,
-        batch_size: int = 1,
     ) -> list[HYMTTranslationResult]:
-        results: list[HYMTTranslationResult] = []
-        pending = [str(text) for text in texts if str(text or "").strip()]
-        batch_size = max(1, int(batch_size))
-        if batch_size == 1:
-            for text in pending:
-                results.append(
-                    self.profile_translate(
-                        text,
-                        target_language=target_language,
-                        source_language=source_language,
-                        max_new_tokens=max_new_tokens,
-                        sync_cuda=sync_cuda,
-                    )
-                )
-            return results
-        for offset in range(0, len(pending), batch_size):
-            results.extend(
-                result
-                for result in self.profile_translate_batch(
-                    pending[offset : offset + batch_size],
-                    target_language=target_language,
-                    source_language=source_language,
-                    max_new_tokens=max_new_tokens,
-                    sync_cuda=sync_cuda,
-                )
-            )
-        return results
+        return self.profile_translate_batch(
+            (text for text in texts if str(text or "").strip()),
+            target_language=target_language,
+            source_language=source_language,
+            max_new_tokens=max_new_tokens,
+            sync_cuda=sync_cuda,
+        )
 
     def profile_translate(
         self,
@@ -211,7 +220,11 @@ class HYMTTranslator:
             source_language=source_language,
         )
         encode_started = time.perf_counter()
-        input_ids = self._encode_prompt(prompt)
+        input_ids = (
+            self._encode_prompt(prompt)
+            if self._cuda_decoder is None
+            else self._tokenize_prompt(prompt)
+        )
         self._sync_if_needed(sync_cuda)
         encode_wall_sec = time.perf_counter() - encode_started
 
@@ -243,72 +256,16 @@ class HYMTTranslator:
         max_new_tokens: int | None = None,
         sync_cuda: bool = False,
     ) -> list[HYMTTranslationResult]:
-        total_started = time.perf_counter()
-        source_texts = [str(text or "").strip() for text in texts]
-        results = [
-            HYMTTranslationResult(
-                text="",
-                prompt_tokens=0,
-                generated_tokens=0,
-                encode_wall_sec=0.0,
-                generate_wall_sec=0.0,
-                decode_wall_sec=0.0,
-                total_wall_sec=0.0,
+        return [
+            self.profile_translate(
+                text,
+                target_language=target_language,
+                source_language=source_language,
+                max_new_tokens=max_new_tokens,
+                sync_cuda=sync_cuda,
             )
-            for _ in source_texts
+            for text in texts
         ]
-        indexed_texts = [
-            (index, text) for index, text in enumerate(source_texts) if text
-        ]
-        if not indexed_texts:
-            return results
-        target = str(target_language or "").strip()
-        if not target:
-            raise ValueError("target_language must not be empty")
-
-        prompts = [
-            build_hymt_prompt(
-                text, target_language=target, source_language=source_language
-            )
-            for _index, text in indexed_texts
-        ]
-        encode_started = time.perf_counter()
-        input_ids, attention_mask = self._encode_prompts(prompts)
-        self._sync_if_needed(sync_cuda)
-        encode_wall_sec = time.perf_counter() - encode_started
-
-        generate_started = time.perf_counter()
-        generated_ids = self._generate(
-            input_ids,
-            max_new_tokens=max_new_tokens,
-            attention_mask=attention_mask,
-        )
-        self._sync_if_needed(sync_cuda)
-        generate_wall_sec = time.perf_counter() - generate_started
-
-        decode_started = time.perf_counter()
-        generated_rows = [self._trim_right_pad(row).tolist() for row in generated_ids]
-        outputs = self._decode_batch(generated_rows)
-        if len(outputs) != len(indexed_texts):
-            raise RuntimeError("translation batch output length mismatch")
-        decode_wall_sec = time.perf_counter() - decode_started
-        total_wall_sec = time.perf_counter() - total_started
-        prompt_tokens = (
-            attention_mask.to(dtype=torch.long).sum(dim=1).detach().cpu().tolist()
-        )
-        for row_index, ((source_index, _source_text), output, token_ids) in enumerate(
-            zip(indexed_texts, outputs, generated_rows)
-        ):
-            results[source_index] = HYMTTranslationResult(
-                text=str(output).strip(),
-                prompt_tokens=int(prompt_tokens[row_index]),
-                generated_tokens=len(token_ids),
-                encode_wall_sec=encode_wall_sec,
-                generate_wall_sec=generate_wall_sec,
-                decode_wall_sec=decode_wall_sec,
-                total_wall_sec=total_wall_sec,
-            )
-        return results
 
     def _load_model(
         self,
@@ -354,22 +311,6 @@ class HYMTTranslator:
     def _encode_prompt(self, prompt: str) -> torch.Tensor:
         return self._tokenize_prompt(prompt).to(self.input_device)
 
-    def _encode_prompts(self, prompts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = [self._tokenize_prompt(prompt).squeeze(0) for prompt in prompts]
-        max_len = max(int(row.shape[-1]) for row in rows)
-        pad_token_id = getattr(self.tokenizer, "pad_token_id", None)
-        if pad_token_id is None:
-            pad_token_id = getattr(self.tokenizer, "eos_token_id", 0)
-        input_ids = torch.full(
-            (len(rows), max_len), int(pad_token_id), dtype=torch.long
-        )
-        attention_mask = torch.zeros((len(rows), max_len), dtype=torch.bool)
-        for index, row in enumerate(rows):
-            length = int(row.shape[-1])
-            input_ids[index, max_len - length :] = row.to(dtype=torch.long)
-            attention_mask[index, max_len - length :] = True
-        return input_ids.to(self.input_device), attention_mask.to(self.input_device)
-
     def _tokenize_prompt(self, prompt: str) -> torch.Tensor:
         messages = [{"role": "user", "content": prompt}]
         input_ids = self.tokenizer.apply_chat_template(
@@ -393,38 +334,44 @@ class HYMTTranslator:
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         generate_kwargs = self._build_generate_kwargs(max_new_tokens=max_new_tokens)
+        if self._cuda_decoder is not None:
+            generated = self._cuda_decoder.try_generate_greedy(
+                input_ids, generate_kwargs, attention_mask
+            )
+            if generated is not None:
+                return generated
+            input_ids = input_ids.to(self.input_device)
         if attention_mask is not None:
             generate_kwargs["attention_mask"] = attention_mask
         if self.decode_backend == "fixed_mask" and self._can_use_fixed_mask_decode(
             generate_kwargs
         ):
             generate_kwargs["custom_generate"] = _hymt_fixed_mask_generate
+            if (
+                self._cuda_decoder is not None
+                and input_ids.shape[0] == 1
+                and "cache_config" not in generate_kwargs
+                and "past_key_values" not in generate_kwargs
+            ):
+                from transformers import StaticCache
+
+                # HF's reusable cache assumes each decoding method initializes it.
+                # The graph owns its cache, so give the fallback a lazy per-call cache.
+                generate_kwargs["past_key_values"] = StaticCache(
+                    config=self.model.config,
+                    max_cache_len=input_ids.shape[-1]
+                    + generate_kwargs["max_new_tokens"]
+                    - 1,
+                )
+                generate_kwargs["cache_implementation"] = None
+                generate_kwargs["custom_generate"] = partial(
+                    _hymt_fixed_mask_generate, cuda_decoder=self._cuda_decoder
+                )
         outputs = self.model.generate(
             input_ids=input_ids,
             **generate_kwargs,
         )
         return outputs[:, input_ids.shape[-1] :].detach().cpu()
-
-    def _trim_right_pad(self, token_ids: torch.Tensor) -> torch.Tensor:
-        pad_token_id = getattr(self.tokenizer, "pad_token_id", None)
-        if pad_token_id is None:
-            return token_ids
-        end = int(token_ids.shape[-1])
-        while end > 0 and int(token_ids[end - 1]) == int(pad_token_id):
-            end -= 1
-        return token_ids[:end]
-
-    def _decode_batch(self, rows: list[list[int]]) -> list[str]:
-        batch_decode = getattr(self.tokenizer, "batch_decode", None)
-        if batch_decode is not None:
-            return [
-                str(text).strip()
-                for text in batch_decode(rows, skip_special_tokens=True)
-            ]
-        return [
-            str(self.tokenizer.decode(row, skip_special_tokens=True)).strip()
-            for row in rows
-        ]
 
     def _can_use_fixed_mask_decode(self, generate_kwargs: dict[str, Any]) -> bool:
         return (
@@ -630,6 +577,7 @@ def _hymt_fixed_mask_generate(
     generation_config: Any,
     synced_gpus: bool = False,
     streamer: Any | None = None,
+    cuda_decoder: Any | None = None,
     **model_kwargs: Any,
 ) -> torch.LongTensor:
     """Sampling loop for static-cache, single-user HY-MT subtitle translation.
@@ -638,7 +586,24 @@ def _hymt_fixed_mask_generate(
     criteria, and sampling ops, but bypasses per-token input/attention-mask
     concatenation by using fixed-shape token and mask buffers.
     """
-    del streamer
+    logits_to_keep = model_kwargs.get("logits_to_keep", 1)
+    if (
+        cuda_decoder is not None
+        and not synced_gpus
+        and streamer is None
+        and type(logits_to_keep) is int
+        and logits_to_keep == 1
+    ):
+        generated = cuda_decoder.try_generate(
+            input_ids,
+            logits_processor,
+            stopping_criteria,
+            generation_config,
+            model_kwargs.get("attention_mask"),
+        )
+        if generated is not None:
+            return generated
+
     batch_size, prompt_len = input_ids.shape[:2]
     max_length = int(generation_config.max_length)
     sequences = torch.empty(
@@ -673,7 +638,6 @@ def _hymt_fixed_mask_generate(
         max_length, device=input_ids.device, dtype=torch.long
     )
     use_cache = bool(model_kwargs.get("use_cache", True))
-    logits_to_keep = model_kwargs.get("logits_to_keep", 1)
     pad_token_id = generation_config._pad_token_tensor
     do_sample = bool(generation_config.do_sample)
     has_eos_stopping_criteria = any(

@@ -42,7 +42,7 @@ audio frames
 
 TranslationRuntime
   -> TranslationModelActor
-  -> HYMTTranslator.translate(...) / translate_batch(...)
+  -> HYMTTranslator.translate(...)
   -> event_queue
 
 sender task
@@ -100,10 +100,8 @@ Stable, while a target language is active:
 - stable units close when the current `partial` tail clears, or during
   `finish`; punctuation is not treated as proof that a translation unit is
   complete;
-- stable generation runs through one model actor; when
-  `--translation-stable-batch-size` is greater than `1`, adjacent queued stable
-  jobs with the same source language and target language may share one
-  `translate_batch` call;
+- stable generation runs through one model actor, one translation unit at a
+  time;
 - realtime WebSocket stable jobs are not dropped for backlog pressure and are
   not timed out by the service; offline file-stream stable jobs use
   `--translation-stable-timeout-ms` so the final file document can complete;
@@ -156,11 +154,12 @@ Scheduling:
 - preview has priority over normal stable backlog because it is the lowest
   latency translation path;
 - preview work that has not entered the model can be superseded by newer state;
+- when a pending preview is cancelled, the worker exits its debounce wait so
+  ready stable jobs can proceed;
 - a preview model call that already entered HY-MT cannot be preempted and may
   delay later stable history or `finish`;
 - stable backlog runs when no preview is ready and is drained during `finish`;
-- stable batching preserves output event order and never batches across source
-  language or target language;
+- stable jobs publish one result at a time in source order;
 - finish-created stable jobs have priority during `finish`;
 - if a stable job is already running when preview arrives, do not cancel the
   model actor call; drop the preview if it is stale by completion time;
@@ -198,16 +197,24 @@ Preview results after finish are ignored. Source-only mode keeps the current
 ## Translator
 
 `HYMTTranslator.translate(text, *, target_language, source_language="",
-max_new_tokens=512) -> str` remains synchronous. `translate_batch(...)` is an
-optional stable-batching path with the same target/source language contract.
-Runtime calls both through the single `TranslationModelActor` thread. Load the
-model once at startup and never download weights from request handling.
+max_new_tokens=512) -> str` remains synchronous. List-oriented translation APIs
+call the translator once per text and return results in input order. Runtime
+calls run through the single `TranslationModelActor` thread. Load the model once
+at startup and never download weights from request handling.
 
 Translation defaults to `tencent/Hy-MT3-1.8B` with greedy generation, a repetition
 penalty of 1.05, and the assistant marker from the checkpoint's chat template.
 The pinned Transformers version loads `hunyuan_v1_dense` with
-`trust_remote_code` disabled. The CUDA profile uses `sdpa`, `fixed_mask` decode,
-fused RMSNorm, and W8A16 on gate/up when Triton is available.
+`trust_remote_code` disabled. The CUDA profile uses unquantized BF16 weights,
+`sdpa`, `fixed_mask` decode, and fused RMSNorm. On SM120 with Triton, the
+native CUDA Graph uses lossless BF16 weight packing for single-request decode.
+Standard greedy requests enter the graph
+with prompts up to 512 tokens and total contexts up to 1,024 tokens. A single
+row can be unpadded or supply an explicit all-ones attention mask. The graph
+captures prefill by prompt length and reuses decode state across requests.
+Other settings use Transformers validation and fixed-mask generation.
+The optional `--translation-w8a16` flag quantizes decoder projections and the
+output head on SM120. It applies to gate/up on other supported CUDA devices.
 
 Prompt, sampling, tokenizer/model, or decode-path changes require the
 translation quality gate. Protocol/runtime-only changes do not.
@@ -309,10 +316,11 @@ The service uses a fixed 256-token latency/runaway cap.
 The model quality gate above uses the translator default `512` unless that cap is
 the change being tested.
 
-The default CUDA profile passed the 1,200-case gate against stock
-Hy-MT3-1.8B with zero new quality errors and two new warnings.
-The largest per-direction mean chrF2 drop was 0.1339 for Chinese to English,
-within the 0.5-point threshold.
+The unquantized BF16 profile passed the 1,200-case gate against stock
+Hy-MT3-1.8B with zero new quality errors and two new warnings. The largest
+per-direction mean chrF2 drop was 0.0713 points, within the 0.5-point threshold.
+The optional SM120 W8A16 profile passed with zero new errors, four new
+warnings, and a largest directional mean drop of 0.0037 points.
 
 Private audio, transcripts, and generated outputs stay in `local_data/`,
 `local_goldens/`, or `/tmp`.

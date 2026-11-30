@@ -97,7 +97,6 @@ class MLXHYMTTranslator:
         source_language: str = "",
         max_new_tokens: int | None = None,
         sync_cuda: bool = False,  # accepted, ignored (no CUDA on MLX)
-        batch_size: int = 1,  # accepted, ignored (MLX runs batch-1)
     ) -> List[HYMTTranslationResult]:
         return [
             self.profile_translate(

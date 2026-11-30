@@ -87,14 +87,6 @@ class VariableLengthTokenizer(FakeTokenizer):
         return torch.tensor([[10, 11]], dtype=torch.long)
 
 
-class ShortBatchDecodeTokenizer(FakeTokenizer):
-    def batch_decode(
-        self, rows: list[list[int]], *, skip_special_tokens: bool
-    ) -> list[str]:
-        del rows, skip_special_tokens
-        return ["only one output"]
-
-
 class FakeModel(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -157,7 +149,7 @@ class TestHYMTTranslator:
     def test_default_model_is_hymt3_with_optimized_decode(self) -> None:
         assert DEFAULT_HYMT_MODEL == "tencent/Hy-MT3-1.8B"
         assert DEFAULT_HYMT_DECODE_BACKEND == "fixed_mask"
-        assert DEFAULT_HYMT_W8A16
+        assert not DEFAULT_HYMT_W8A16
         assert DEFAULT_HYMT_FUSED_RMSNORM
 
     def test_injected_model_uses_default_optimization_profile(self) -> None:
@@ -180,11 +172,9 @@ class TestHYMTTranslator:
         assert translator.decode_backend == DEFAULT_HYMT_DECODE_BACKEND
         assert translator.w8a16 is DEFAULT_HYMT_W8A16
         assert translator.fused_rmsnorm is DEFAULT_HYMT_FUSED_RMSNORM
-        patch_w8a16.assert_called_once_with(
-            model, suffixes=("gate_proj", "up_proj"), prefill_gemm="cublas"
-        )
+        patch_w8a16.assert_not_called()
         patch_rmsnorm.assert_called_once()
-        assert translator.w8a16_patch_count == 2
+        assert translator.w8a16_patch_count == 0
         assert translator.fused_rmsnorm_patch_count == 3
 
     def test_pinned_transformers_has_native_hymt3_model_mapping(self) -> None:
@@ -386,30 +376,28 @@ class TestHYMTTranslator:
             "translated text",
         ]
 
-    def test_translate_batch_preserves_order_and_left_pads_prompts(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        tokenizer = VariableLengthTokenizer()
-        clock = iter([0.0, 1.0, 1.1, 2.0, 2.25, 3.0, 3.05, 3.2])
-        monkeypatch.setattr(
-            translation_module.time, "perf_counter", lambda: next(clock)
-        )
+    def test_translate_list_processes_each_prompt_individually(self) -> None:
         model = FakeModel()
+        tokenizer = VariableLengthTokenizer()
         translator = HYMTTranslator(
             "fake-model",
             device="cpu",
             w8a16=False,
             fused_rmsnorm=False,
-            generation_config=HYMTGenerationConfig(),
             model=model,
             tokenizer=tokenizer,
         )
 
-        results = translator.profile_translate_batch(
-            ["first", "", "second"],
-            target_language="Chinese",
-            max_new_tokens=4,
-        )
+        def generate_one(*, input_ids, **kwargs):
+            assert "attention_mask" not in kwargs
+            assert input_ids.shape[0] == 1
+            suffix = [[21, 22]] if input_ids.shape[1] == 2 else [[31, 32]]
+            return torch.cat((input_ids, input_ids.new_tensor(suffix)), dim=1)
+
+        with mock.patch.object(model, "generate", side_effect=generate_one) as generate:
+            results = translator.profile_translate_batch(
+                ["first", "", "second"], target_language="Chinese", max_new_tokens=4
+            )
 
         assert [result.text for result in results] == [
             "translated text",
@@ -418,37 +406,492 @@ class TestHYMTTranslator:
         ]
         assert [result.prompt_tokens for result in results] == [2, 0, 4]
         assert [result.generated_tokens for result in results] == [2, 0, 2]
-        assert results[0].generate_wall_sec == 0.25
-        assert results[0].generate_wall_sec == results[2].generate_wall_sec
-        assert results[0].total_wall_sec == 3.2
         assert tokenizer.template_calls == 2
-        assert model.input_ids is not None
-        assert model.input_ids.tolist() == [[0, 0, 10, 11], [10, 11, 12, 13]]
-        attention_mask = model.generate_kwargs["attention_mask"]
-        assert isinstance(attention_mask, torch.Tensor)
-        assert attention_mask.cpu().tolist() == [
-            [False, False, True, True],
-            [True, True, True, True],
+        assert [
+            call.kwargs["input_ids"].tolist() for call in generate.call_args_list
+        ] == [[[10, 11]], [[10, 11, 12, 13]]]
+
+
+class TestHYMTFixedMaskDecode:
+    def test_qkv_separated_rows_use_original_dense_weights(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime.translation_bf16_weights import PackedBF16Rows
+
+        scales = (2 ** (torch.arange(3072, device="cuda") % 4)).bfloat16()
+        weight = scales[:, None].expand(-1, 2048).contiguous()
+        weight[3, -1] = 2**24
+        weight[18, -1] = -(2**24)
+        weight[3070, -1] = 2**24
+        hidden = weight.new_zeros((1, 2048))
+        hidden[0, 0] = 2**24
+        hidden[0, 8] = 1
+        hidden[0, 32] = 2
+        hidden[0, 512] = -(2**24)
+        hidden[0, -1] = 1
+
+        (baseline,) = PackedBF16Rows.try_pack_many((weight,))
+        (separated,) = PackedBF16Rows.try_pack_many((weight,), separate_dense_rows=True)
+        assert baseline is not None
+        assert separated is not None and separated.rows_separated
+        assert separated.dense_rows is None
+        assert torch.equal(separated.mantissas, baseline.mantissas)
+        assert torch.equal(separated.exponents, baseline.exponents)
+        torch.testing.assert_close(
+            separated.project(hidden, weight),
+            baseline.project(hidden, weight),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_attention_output_packs_dense_rows_in_original_order(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime.translation_bf16_weights import PackedBF16Rows
+
+        scales = (2 ** (torch.arange(2048, device="cuda") % 4)).bfloat16()
+        weight = scales[:, None].expand(-1, 2048).contiguous()
+        weight[::5, -1] = 2**24
+        hidden = weight.new_zeros((1, 2048))
+        hidden[0, 0] = 2**24
+        hidden[0, 8] = 1
+        hidden[0, 32] = 2
+        hidden[0, 512] = -(2**24)
+
+        (ordered,) = PackedBF16Rows.try_pack_many((weight,), separate_dense_rows=True)
+        assert ordered is not None
+        torch.testing.assert_close(ordered.dense_rows, weight[::5].view(torch.int32))
+        expected = (scales * 2)[None, :]
+        torch.testing.assert_close(
+            ordered.project(hidden, weight), expected, rtol=0, atol=0
+        )
+        with mock.patch.object(torch, "empty_like", side_effect=torch.OutOfMemoryError):
+            (mixed,) = PackedBF16Rows.try_pack_many((weight,), separate_dense_rows=True)
+        assert mixed is not None and mixed.dense_rows is None
+        torch.testing.assert_close(
+            mixed.project(hidden, weight), expected, rtol=0, atol=0
+        )
+        weight[::5, -1] = scales[::5]
+        (all_compact,) = PackedBF16Rows.try_pack_many(
+            (weight,), separate_dense_rows=True
+        )
+        assert all_compact is not None
+        assert (
+            all_compact.dense_rows is not None and all_compact.dense_rows.numel() == 0
+        )
+        torch.testing.assert_close(
+            all_compact.project(hidden, weight), expected, rtol=0, atol=0
+        )
+
+    def test_packed_gate_up_preserves_fp32_reduction_order(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime.translation_bf16_weights import PackedBF16Rows
+
+        weight = torch.ones((8, 2048), device="cuda", dtype=torch.bfloat16)
+        (packed,) = PackedBF16Rows.try_pack_many((weight,), column_groups=4)
+        assert packed is not None
+        hidden = weight.new_zeros((1, 2048))
+        hidden[0, 0] = 2**24
+        hidden[0, 8] = 1
+        hidden[0, 128] = -(2**24)
+        torch.testing.assert_close(
+            packed.gate_up(hidden, weight), weight.new_zeros((1, 4))
+        )
+
+        hidden[0, 8] = 0
+        hidden[0, 32] = 1
+        expected = torch.nn.functional.silu(
+            torch.ones((1, 4), device="cuda")
+        ).bfloat16()
+        torch.testing.assert_close(
+            packed.gate_up(hidden, weight), expected, rtol=0, atol=0
+        )
+
+    def test_ordered_gate_pairs_preserve_raw_fallback_and_output_order(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime import translation_bf16_weights as weights
+
+        pairs = 6144
+        rows = torch.arange(2 * pairs, device="cuda")
+        scale = (2 ** (rows % 4)).bfloat16()
+        weight = scale[:, None].expand(-1, 2048).contiguous()
+        weight[3, -1] = 2**24
+        weight[pairs + 17, -1] = 2**24
+        weight[pairs - 5, 700] = -(2**24)
+        hidden = weight.new_zeros((1, 2048))
+        hidden[0, 0] = 2**24
+        hidden[0, 8] = 1
+        hidden[0, 32] = 2
+        hidden[0, 128] = -(2**24)
+
+        with mock.patch.object(
+            weights, "_order_full_rows", side_effect=torch.OutOfMemoryError
+        ):
+            (mixed,) = weights.PackedBF16Rows.try_pack_many(
+                (weight,), column_groups=4, order_full_rows=True
+            )
+        (ordered,) = weights.PackedBF16Rows.try_pack_many(
+            (weight,), column_groups=4, order_full_rows=True
+        )
+        assert mixed is not None and mixed.row_order is None
+        assert ordered is not None and ordered.full_rows == pairs - 3
+        assert ordered.row_order is not None
+        torch.testing.assert_close(
+            ordered.row_order[-3:],
+            rows.new_tensor([3, 17, pairs - 5], dtype=torch.int32),
+        )
+        torch.testing.assert_close(
+            ordered.gate_up(hidden, weight),
+            mixed.gate_up(hidden, weight),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_ordered_down_rows_mixed_and_full_tiles_match(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime.translation_bf16_weights import PackedBF16Rows
+
+        scales = (2 ** (torch.arange(2048, device="cuda") % 4)).bfloat16()
+        weight = scales[:, None].expand(-1, 6144).contiguous()
+        weight[3, -1] = 2**24
+        weight[19, 1600] = 2**24
+        weight[-7, 99] = -(2**24)
+        hidden = weight.new_zeros((1, 6144))
+        hidden[0, 0] = 2**24
+        hidden[0, 1] = 1
+        hidden[0, 8] = 1
+        hidden[0, 1024] = -(2**24)
+        hidden[0, 2048 + 32] = 2
+
+        (mixed,) = PackedBF16Rows.try_pack_many((weight,), column_groups=6)
+        (ordered,) = PackedBF16Rows.try_pack_many(
+            (weight,), column_groups=6, order_full_rows=True
+        )
+        assert mixed is not None
+        assert ordered is not None and ordered.full_rows == 2045
+        assert ordered.row_order is not None
+        torch.testing.assert_close(
+            ordered.project(hidden, weight),
+            mixed.project(hidden, weight),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            ordered.project(hidden, weight), (scales * 4)[None, :], rtol=0, atol=0
+        )
+
+    def test_prefill_residual_reduces_all_splits_before_rounding(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime.translation_cuda import _normalize_residual
+
+        length, width = 32, 2048
+        rows = torch.arange(length, device="cuda", dtype=torch.float32)
+        hidden = (
+            (rows[:, None] / 32).expand(length, width).contiguous().bfloat16()[None]
+        )
+        partials = hidden.new_zeros((8, length, width), dtype=torch.float32)
+        partials[0].fill_(2**24)
+        partials[1].copy_(torch.arange(width, device="cuda") % 8 / 8)
+        partials[2].fill_(-(2**24))
+        partials[4].fill_(0.5)
+        partials[5].fill_(0.25)
+        partials[6].fill_(-0.125)
+        partials[7].fill_(0.125)
+        norm = SimpleNamespace(weight=hidden.new_ones(width), variance_epsilon=1e-5)
+        index = torch.tensor([17], device="cuda")
+
+        for splits in (4, 8):
+            even = partials[0] + partials[2]
+            odd = partials[1] + partials[3]
+            if splits == 8:
+                even = (even + partials[4]) + partials[6]
+                odd = (odd + partials[5]) + partials[7]
+            update = (even + odd).bfloat16()[None]
+            expected, expected_residual = _normalize_residual(
+                norm, hidden, update, round_norm=True, keep_residual=True
+            )
+            actual, residual = _normalize_residual(
+                norm,
+                hidden,
+                partials[:splits],
+                round_norm=True,
+                keep_residual=True,
+                split_update=True,
+            )
+            selected, _ = _normalize_residual(
+                norm,
+                hidden,
+                partials[:splits],
+                round_norm=True,
+                split_update=True,
+                last_index=index,
+            )
+            assert torch.equal(expected_residual, residual)
+            assert torch.equal(expected, actual)
+            assert torch.equal(expected.index_select(1, index), selected)
+
+    def test_prefill_gate_up_covers_full_and_partial_token_tiles(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime.translation_cuda import _prefill_bf16_gate_up
+
+        eye = torch.eye(64, device="cuda", dtype=torch.bfloat16)
+        projection = SimpleNamespace(
+            weight=torch.cat((eye, eye.roll(-1, dims=1))),
+            in_features=64,
+            out_features=128,
+        )
+        for length in (48, 96):
+            inputs = (torch.arange(length * 64, device="cuda") % 11 - 5).view(
+                1, length, 64
+            ).bfloat16() / 4
+            expected = torch.nn.functional.silu(inputs) * inputs.roll(1, dims=-1)
+            actual = _prefill_bf16_gate_up(projection, inputs)
+            assert torch.equal(expected, actual)
+
+    def test_prefill_qkv_partials_match_standalone_reduction(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime.translation_cuda import _prefill_qkv
+
+        size, width, heads, kv_heads = 32, 128, 16, 4
+        columns = (heads + 2 * kv_heads) * width
+        device = torch.device("cuda", torch.cuda.current_device())
+        partials = torch.empty((4, size, columns), device=device, dtype=torch.float32)
+        partials[0].fill_(2**24)
+        partials[1].fill_(1)
+        partials[2].fill_(-(2**24))
+        partials[3].copy_(torch.arange(columns, device=device) % 16 / 32)
+        qkv = ((partials[0] + partials[2]) + (partials[1] + partials[3])).bfloat16()[
+            None
         ]
 
-    def test_translate_batch_rejects_decoder_output_count_mismatch(self) -> None:
+        cos = qkv.new_full((size, width), 0.75)
+        sin = qkv.new_full((size, width), 0.25)
+        weight = qkv.new_ones(width)
+
+        def prepare(projections, splits):
+            query = qkv.new_empty((1, heads, size, width))
+            key = qkv.new_empty((1, kv_heads, size, width))
+            value = torch.empty_like(key)
+            _prefill_qkv[(size, heads + kv_heads)](
+                projections,
+                cos,
+                sin,
+                weight,
+                weight,
+                query,
+                key,
+                value,
+                size,
+                size,
+                width,
+                heads,
+                kv_heads,
+                1e-5,
+                1e-5,
+                True,
+                splits,
+                num_warps=1,
+            )
+            return query, key, value
+
+        for expected, actual in zip(prepare(qkv, 1), prepare(partials, 4)):
+            assert torch.equal(expected, actual)
+
+    def test_device_loop_stops_on_eos_and_resets_for_each_launch(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            pytest.skip("Requires a CUDA SM120 device")
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime.translation_cuda import _capture
+        from qwen3_asr_runtime.translation_cuda_loop import DeviceDecodeLoop
+
+        if not DeviceDecodeLoop.available():
+            pytest.skip("CUDA conditional decoder requires NVIDIA runtime compilation")
+        device = torch.device("cuda", torch.cuda.current_device())
+        position = torch.zeros(1, dtype=torch.long, device=device)
+        token = torch.zeros_like(position)
+
+        def step() -> None:
+            position.add_(1)
+            token.add_(1)
+
+        graph = _capture(device, step, keep_graph=True)
+        loop = DeviceDecodeLoop.create(graph, position, token)
+        if loop is None:
+            pytest.skip("CUDA driver does not support conditional graphs")
+
+        position.fill_(4)
+        assert loop.run(10, -1) == 10
+        position.fill_(3)
+        token.zero_()
+        assert loop.run(10, 0) == 3
+        assert loop.run(3, 1) == 3
+        token.fill_(3)
+        assert loop.run(10, 7) == 7
+        del loop
+        graph.replay()
+        assert position.item() == 8
+
+        copy_graph = _capture(device, lambda: token.copy_(position), keep_graph=True)
+        assert DeviceDecodeLoop.create(copy_graph, position, token) is None
+        position.fill_(12)
+        copy_graph.replay()
+        assert token.item() == 12
+
+    def test_native_cuda_decoder_returns_generated_suffix(self) -> None:
+        model = FakeModel()
         translator = HYMTTranslator(
             "fake-model",
             device="cpu",
             w8a16=False,
             fused_rmsnorm=False,
-            generation_config=HYMTGenerationConfig(),
-            model=FakeModel(),
-            tokenizer=ShortBatchDecodeTokenizer(),
+            model=model,
+            tokenizer=FakeTokenizer(),
+        )
+        decoder = mock.Mock()
+        suffix = torch.tensor([[21, 22]])
+        decoder.try_generate_greedy.return_value = suffix
+        translator._cuda_decoder = decoder
+
+        tokens = torch.tensor([[10, 11, 12]])
+        mask = torch.ones_like(tokens, dtype=torch.bool)
+        result = translator._generate(tokens, max_new_tokens=4, attention_mask=mask)
+
+        assert torch.equal(result, suffix)
+        assert model.input_ids is None
+        assert decoder.try_generate_greedy.call_args.args[2] is mask
+
+    def test_packed_weights_oom_releases_one_cache_level_per_retry(self) -> None:
+        pytest.importorskip("triton")
+        from qwen3_asr_runtime import translation_cuda
+
+        decoder = translation_cuda.HunyuanCudaDecoder(object(), penalty=1.05)
+        packed_head = object()
+        packed_gates = (object(),)
+        decoder._packed_head = packed_head
+        decoder._packed_gates = packed_gates
+        decoder._packed_projections = ((object(), object(), object()),)
+        packed_graph = mock.Mock()
+        packed_graph.generate.side_effect = torch.OutOfMemoryError("test allocation")
+        decoder.graphs.update({512: packed_graph, 1024: object()})
+        dense_graph = mock.Mock()
+        tokens = torch.tensor([[10, 11]])
+        suffix = torch.tensor([[21, 22]])
+        dense_graph.generate.return_value = suffix
+
+        with mock.patch.object(
+            translation_cuda,
+            "_DecodeGraph",
+            side_effect=[packed_graph, packed_graph, dense_graph],
+        ) as build_graph:
+            assert decoder._generate(tokens, 4, 1, 512) is suffix
+            assert decoder._generate(tokens, 4, 1, 512) is suffix
+
+        assert build_graph.call_args_list == [
+            mock.call(
+                decoder.model,
+                512,
+                decoder.penalty,
+                packed_head=packed_head,
+                packed_gates=packed_gates,
+                packed_projections=None,
+            ),
+            mock.call(
+                decoder.model,
+                512,
+                decoder.penalty,
+                packed_head=packed_head,
+                packed_gates=None,
+                packed_projections=None,
+            ),
+            mock.call(
+                decoder.model,
+                512,
+                decoder.penalty,
+                packed_head=None,
+                packed_gates=None,
+                packed_projections=None,
+            ),
+        ]
+        assert decoder._packed_head is None
+        assert decoder._packed_gates is None
+        assert decoder._packed_projections is None
+        assert decoder.graphs == {512: dense_graph}
+
+    def test_cuda_graph_requests_use_fresh_fallback_caches(self) -> None:
+        from transformers import StaticCache
+        from transformers.models.hunyuan_v1_dense.configuration_hunyuan_v1_dense import (
+            HunYuanDenseV1Config,
         )
 
-        with pytest.raises(RuntimeError):
-            translator.profile_translate_batch(
-                ["first", "second"], target_language="Chinese"
-            )
+        model = FakeModel()
+        model.config = HunYuanDenseV1Config()
+        translator = HYMTTranslator(
+            "fake-model",
+            device="cpu",
+            w8a16=False,
+            fused_rmsnorm=False,
+            model=model,
+            tokenizer=FakeTokenizer(),
+        )
+        translator.input_device = torch.device("cuda:0")
+        translator._cuda_decoder = mock.Mock()
+        translator._cuda_decoder.try_generate_greedy.return_value = None
+        input_ids = torch.tensor([[10, 11]])
+        input_ids.to = mock.Mock(return_value=input_ids)
 
+        translator._generate(input_ids, max_new_tokens=4)
+        first = model.generate_kwargs["past_key_values"]
+        assert isinstance(first, StaticCache)
+        assert first.get_max_cache_shape() == 5
+        assert model.generate_kwargs["cache_implementation"] is None
 
-class TestHYMTFixedMaskDecode:
+        translator._generate(input_ids, max_new_tokens=1)
+        second = model.generate_kwargs["past_key_values"]
+        assert isinstance(second, StaticCache)
+        assert second.get_max_cache_shape() == 2
+        assert second is not first
+
     def test_static_sdpa_attention_masks_are_causal_4d_views(self) -> None:
         model = SimpleNamespace(config=SimpleNamespace(_attn_implementation="sdpa"))
 
@@ -534,9 +977,8 @@ class TestHYMTModelPath:
         with mock.patch(
             "huggingface_hub.snapshot_download", return_value=snapshot_path
         ) as download:
-            assert (
-                _resolve_model_path("org/model", local_files_only=True)
-                == str(snapshot_path)
+            assert _resolve_model_path("org/model", local_files_only=True) == str(
+                snapshot_path
             )
 
         download.assert_called_once_with(
@@ -548,12 +990,9 @@ class TestHYMTModelPath:
         with mock.patch(
             "huggingface_hub.snapshot_download", return_value=snapshot_path
         ) as download:
-            assert (
-                _resolve_model_path(
-                    "org/model", local_files_only=True, model_revision="abc123"
-                )
-                == str(snapshot_path)
-            )
+            assert _resolve_model_path(
+                "org/model", local_files_only=True, model_revision="abc123"
+            ) == str(snapshot_path)
 
         download.assert_called_once_with(
             repo_id="org/model", revision="abc123", local_files_only=True
