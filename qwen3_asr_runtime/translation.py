@@ -8,7 +8,7 @@ from typing import Any, Iterable, Optional
 
 import torch
 
-DEFAULT_HYMT_MODEL = "tencent/Hy-MT2-1.8B"
+DEFAULT_HYMT_MODEL = "tencent/Hy-MT3-1.8B"
 DEFAULT_HYMT_MAX_NEW_TOKENS = 512
 DEFAULT_HYMT_ATTN_IMPLEMENTATION = "sdpa"
 DEFAULT_HYMT_DECODE_BACKEND = "fixed_mask"
@@ -18,6 +18,8 @@ _HYMT_PROMPT_TEMPLATE = (
     "Translate the following segment into {target_language}, keeping the original format, "
     "without additional explanation.\n\n{source_text}"
 )
+# Existing session targets identify the original script variants.
+_HYMT_TARGET_NAMES = {"Kazakh": "Arabic Kazakh", "Mongolian": "Traditional Mongolian"}
 
 
 @dataclass(frozen=True)
@@ -95,9 +97,6 @@ class HYMTTranslator:
         self.w8a16 = bool(w8a16)
         self.w8a16_patch_count = 0
         if self.w8a16:
-            # Decode-bound model: weight-only int8 on the full-occupancy gate/up
-            # linears (out=6144) cuts per-token decode ~16%; the cuBLAS prefill
-            # GEMM avoids the Triton-GEMM penalty -> ~1.12x end-to-end. chrF-gated.
             from .quant_linears import patch_linears_w8a16
 
             self.w8a16_patch_count = patch_linears_w8a16(
@@ -106,10 +105,6 @@ class HYMTTranslator:
         self.fused_rmsnorm = bool(fused_rmsnorm)
         self.fused_rmsnorm_patch_count = 0
         if self.fused_rmsnorm:
-            # Decode-bound model: F.rms_norm fusion cuts per-layer norm overhead
-            # ~1.12x on HY-MT (interleaved A/B). Independent of W8A16 (norms, not
-            # linears). Not bit-identical -- a bf16 argmax flip can rephrase a
-            # low-margin token -- gated by the translation chrF golden like W8A16.
             from .fused_rmsnorm import patch_model_rmsnorms
 
             self.fused_rmsnorm_patch_count = patch_model_rmsnorms(self.model)
@@ -334,7 +329,6 @@ class HYMTTranslator:
             model_path,
             local_files_only=local_files_only,
             trust_remote_code=trust_remote_code,
-            fix_mistral_regex=True,
             **revision_kwargs,
         )
         kwargs: dict[str, Any] = {
@@ -381,7 +375,7 @@ class HYMTTranslator:
         input_ids = self.tokenizer.apply_chat_template(
             messages,
             tokenize=True,
-            add_generation_prompt=False,
+            add_generation_prompt=True,
             return_tensors="pt",
         )
         if not isinstance(input_ids, torch.Tensor):
@@ -478,7 +472,9 @@ def build_hymt_prompt(
     target = str(target_language or "").strip()
     if not target:
         raise ValueError("target_language must not be empty")
-    return _HYMT_PROMPT_TEMPLATE.format(target_language=target, source_text=source_text)
+    return _HYMT_PROMPT_TEMPLATE.format(
+        target_language=_HYMT_TARGET_NAMES.get(target, target), source_text=source_text
+    )
 
 
 def _normalize_model_revision(model_revision: str | None) -> str | None:

@@ -702,7 +702,7 @@ class TestRealtimeServerCli:
         assert args.timestamp_model == "Qwen/Qwen3-ForcedAligner-0.6B"
         assert args.timestamp_fused is None
         assert args.timestamp_finish_timeout_ms == 30000
-        assert args.translation_model == "tencent/Hy-MT2-1.8B"
+        assert args.translation_model == "tencent/Hy-MT3-1.8B"
         assert args.translation_preview
         assert args.translation_stable_timeout_ms == 30000
         assert args.translation_stable_batch_size == 1
@@ -1863,11 +1863,11 @@ class TestRealtimeServerCli:
         )
 
         session_config = _session_translation_config(
-            {"type": "start", "target_language": "Japanese"},
+            {"type": "start", "target_language": "Swedish"},
             config,
         )
         assert session_config is not None
-        assert session_config.target_language == "Japanese"
+        assert session_config.target_language == "Swedish"
         assert session_config.max_new_tokens == 16
 
     def test_start_payload_rejects_translation_target_outside_hymt_model_card(
@@ -1877,7 +1877,7 @@ class TestRealtimeServerCli:
 
         with pytest.raises(ValueError, match="Unsupported target_language"):
             _session_translation_config(
-                {"type": "start", "target_language": "Swedish"}, config
+                {"type": "start", "target_language": "Klingon"}, config
             )
 
     def test_start_payload_normalizes_translation_target(self) -> None:

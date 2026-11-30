@@ -15,7 +15,10 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-from qwen3_asr_runtime.mlx_hunyuan.config import MLXHunyuanConfig, _effective_rope_base
+from qwen3_asr_runtime.mlx_hunyuan.config import (  # noqa: E402
+    MLXHunyuanConfig,
+    _effective_rope_base,
+)
 
 MODEL = os.environ.get("FUNYI_MLX_HYMT_MODEL")
 needs_model = pytest.mark.skipif(
@@ -24,7 +27,7 @@ needs_model = pytest.mark.skipif(
 
 
 def _hymt_config_dict() -> dict:
-    # Mirrors tencent/Hy-MT2-1.8B / mlx-community/Hy-MT2-1.8B-4bit config.json.
+    # Mirrors tencent/Hy-MT3-1.8B config.json.
     return {
         "model_type": "hunyuan_v1_dense",
         "vocab_size": 120818,

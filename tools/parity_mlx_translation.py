@@ -13,9 +13,7 @@ Cases come from --cases-json (a JSON list of {id?, text, target_language,
 source_language?, reference?}) or a small built-in default set for smoke checks.
 
 Examples:
-    uv run python tools/parity_mlx_translation.py \
-        --model mlx-community/Hy-MT2-1.8B-4bit \
-        --reference-model tencent/Hy-MT2-1.8B --min-chrf 50
+    uv run python tools/parity_mlx_translation.py --min-chrf 50
     uv run python tools/parity_mlx_translation.py --reference-json local_goldens/mlx_translation_ref.json
 """
 
@@ -24,7 +22,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import time
 from pathlib import Path
 from statistics import mean
 
@@ -66,11 +63,13 @@ def _load_cases(path: str | None) -> list[dict]:
 
 
 def main() -> int:
+    from qwen3_asr_runtime.translation import DEFAULT_HYMT_MODEL
+
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--model",
-        default="mlx-community/Hy-MT2-1.8B-4bit",
-        help="MLX (4bit) HY-MT checkpoint",
+        default=DEFAULT_HYMT_MODEL,
+        help="HY-MT checkpoint for the MLX backend",
     )
     ap.add_argument("--dtype", default="bfloat16", help="MLX compute dtype")
     ap.add_argument(
@@ -83,7 +82,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--reference-model",
-        default="tencent/Hy-MT2-1.8B",
+        default=DEFAULT_HYMT_MODEL,
         help="stock model for the live reference",
     )
     ap.add_argument("--max-new-tokens", type=int, default=256)

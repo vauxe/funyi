@@ -17,12 +17,11 @@ from transformers import AutoTokenizer
 
 from .mlx_common.hub import resolve_model_dir, snapshot_commit
 from .translation import (
+    DEFAULT_HYMT_MODEL,
     HYMTGenerationConfig,
     HYMTTranslationResult,
     build_hymt_prompt,
 )
-
-DEFAULT_MLX_HYMT_MODEL = "mlx-community/Hy-MT2-1.8B-4bit"
 
 
 class MLXHYMTTranslator:
@@ -30,7 +29,7 @@ class MLXHYMTTranslator:
 
     def __init__(
         self,
-        model_path: str = DEFAULT_MLX_HYMT_MODEL,
+        model_path: str = DEFAULT_HYMT_MODEL,
         *,
         dtype: str | None = "bfloat16",
         local_files_only: bool = True,
@@ -52,7 +51,7 @@ class MLXHYMTTranslator:
         resolved = resolve_model_dir(
             self.model_path, local_files_only=local_files_only, revision=model_revision
         )
-        self.tokenizer = _load_tokenizer(resolved, local_files_only=local_files_only)
+        self.tokenizer = AutoTokenizer.from_pretrained(resolved, local_files_only=True)
         self.model, self.config = load_mlx_hunyuan(resolved, dtype=self.dtype)
         self.resolved_model_commit = snapshot_commit(resolved)
 
@@ -179,7 +178,7 @@ class MLXHYMTTranslator:
         ids = self.tokenizer.apply_chat_template(
             messages,
             tokenize=True,
-            add_generation_prompt=False,
+            add_generation_prompt=True,
             return_tensors="np",
         )
         arr = np.asarray(ids, dtype=np.int32)
@@ -188,39 +187,4 @@ class MLXHYMTTranslator:
         return arr
 
 
-def _load_tokenizer(resolved: str, *, local_files_only: bool) -> Any:
-    """Load the HY-MT tokenizer, tolerating mlx-community's re-serialized config.
-
-    mlx-community checkpoints write ``tokenizer_class: TokenizersBackend`` (not a
-    registered transformers class) but still ship a ``tokenizer.json`` and a
-    ``chat_template.jinja``. Fall back to loading the fast tokenizer directly from
-    those, wiring the special tokens and chat template by hand.
-    """
-    try:
-        return AutoTokenizer.from_pretrained(
-            resolved, local_files_only=local_files_only, fix_mistral_regex=True
-        )
-    except (ValueError, KeyError, OSError):
-        import json
-        from pathlib import Path
-
-        from transformers import PreTrainedTokenizerFast
-
-        d = Path(resolved)
-        cfg_path = d / "tokenizer_config.json"
-        tc = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
-        special = {
-            k: tc[k]
-            for k in ("bos_token", "eos_token", "pad_token", "unk_token")
-            if tc.get(k)
-        }
-        tok = PreTrainedTokenizerFast(
-            tokenizer_file=str(d / "tokenizer.json"), **special
-        )
-        jinja = d / "chat_template.jinja"
-        if jinja.exists():
-            tok.chat_template = jinja.read_text(encoding="utf-8")
-        return tok
-
-
-__all__ = ["DEFAULT_MLX_HYMT_MODEL", "MLXHYMTTranslator"]
+__all__ = ["MLXHYMTTranslator"]

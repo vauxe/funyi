@@ -43,10 +43,10 @@ test("window height switches history mode and inline settings drive start payloa
     ...TRANSLATION_TARGET_LANGUAGE_OPTIONS,
   ]);
   assert.ok(selectValues(elements["translation-target-language"]!).includes("Traditional Chinese"));
-  assert.equal(selectValues(elements["translation-target-language"]!).includes("Swedish"), false);
+  assert.ok(selectValues(elements["translation-target-language"]!).includes("Swedish"));
 
   elements["language"]!.value = "Chinese";
-  elements["translation-target-language"]!.value = "Japanese";
+  elements["translation-target-language"]!.value = "Swedish";
   elements["transport-button"]!.click();
 
   const socket = FakeWebSocket.instances[0];
@@ -62,7 +62,7 @@ test("window height switches history mode and inline settings drive start payloa
   assert.equal(payload.audio_format, "pcm_s16le");
   assert.equal(payload.language, "Chinese");
   assert.equal("context" in payload, false);
-  assert.equal(payload.target_language, "Japanese");
+  assert.equal(payload.target_language, "Swedish");
 });
 
 test("compact overlay keeps selectable history virtualized", async () => {
@@ -606,10 +606,10 @@ test("recoverable command errors remain visible while running", async () => {
   socket.message({ type: "ready", sample_rate: 16000 });
   await nextTick();
 
-  socket.message({ type: "error", error: "Unsupported target_language: Swedish." });
+  socket.message({ type: "error", error: "Unsupported target_language: Klingon." });
   await nextTick();
 
-  assert.equal(elements["session-status"]!.textContent, "Unsupported target_language: Swedish.");
+  assert.equal(elements["session-status"]!.textContent, "Unsupported target_language: Klingon.");
   assert.equal(elements["stop-button"]!.title, "Stop");
 });
 

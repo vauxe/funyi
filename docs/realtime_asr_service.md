@@ -107,7 +107,9 @@ to an empty string for auto language detection. Invalid languages are rejected
 before `ready`.
 
 When translation is enabled, `target_language` selects the per-session target.
-Targets must be in the HY-MT model-card language list:
+Targets use the 102 Hy-MT3 language names exposed by the desktop client.
+`Kazakh` and `Mongolian` select Arabic-script Kazakh and traditional
+Mongolian. Use `Cyrillic Kazakh` or `Cyrillic Mongolian` for the Cyrillic variants.
 
 ```json
 {"type":"start","session_id":"local","language":"Chinese","target_language":"English"}
@@ -208,7 +210,7 @@ Optional `ready.translation`, present only when the session has a
 {
   "enabled": true,
   "target_language": "English",
-  "model": "tencent/Hy-MT2-1.8B",
+  "model": "tencent/Hy-MT3-1.8B",
   "stable": {
     "enabled": true,
     "reliable": true,
@@ -548,7 +550,7 @@ Protocol-visible service defaults:
   replaced with `--timestamp-model`;
 - timestamp finish timeout defaults to 30000 ms, and alignment crops include
   500 ms of context on each side;
-- translation defaults to `tencent/Hy-MT2-1.8B`; use `--translation-model` to
+- translation defaults to `tencent/Hy-MT3-1.8B`; use `--translation-model` to
   replace it or `--no-translation` to disable translation;
 - missing Hugging Face models are downloaded during startup and reused from the
   local cache;

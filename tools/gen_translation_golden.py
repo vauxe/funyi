@@ -35,7 +35,7 @@ if str(ROOT) not in sys.path:
 
 # Reuse only pure contracts: prompt builder, and the gate's quality + chrF logic,
 # so the golden's errors/warnings/reference_similarity match what the gate computes.
-from qwen3_asr_runtime.translation import (
+from qwen3_asr_runtime.translation import (  # noqa: E402
     DEFAULT_HYMT_MODEL,
     _normalize_model_revision,
     _resolve_model_path,
@@ -120,7 +120,6 @@ def main() -> None:
         model_path,
         local_files_only=local_only,
         trust_remote_code=args.trust_remote_code,
-        fix_mistral_regex=True,
         **revision_kwargs,
     )
     model = AutoModelForCausalLM.from_pretrained(
@@ -242,7 +241,7 @@ def _translate_stock(
     input_ids = tokenizer.apply_chat_template(
         [{"role": "user", "content": prompt}],
         tokenize=True,
-        add_generation_prompt=False,
+        add_generation_prompt=True,
         return_tensors="pt",
     )
     if not isinstance(input_ids, torch.Tensor):
@@ -252,6 +251,9 @@ def _translate_stock(
     input_ids = input_ids.to(torch.device(device))
     generate_kwargs: dict[str, Any] = {
         "do_sample": False,  # greedy: argmax, fully deterministic, no seed
+        "top_k": 50,
+        "top_p": 1.0,
+        "temperature": 1.0,
         "max_new_tokens": int(max_new_tokens),
         "repetition_penalty": float(repetition_penalty),
         "use_cache": True,

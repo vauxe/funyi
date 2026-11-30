@@ -71,7 +71,7 @@ curl http://127.0.0.1:8000/healthz
 |---|---|---|
 | ASR | `Qwen/Qwen3-ASR-1.7B` | `--model` |
 | 时间戳 | `Qwen/Qwen3-ForcedAligner-0.6B` | `--timestamp-model` |
-| 翻译 | `tencent/Hy-MT2-1.8B` | `--translation-model` |
+| 翻译 | `tencent/Hy-MT3-1.8B` | `--translation-model` |
 
 修改模型后需要重启后端。Apple Silicon MLX 模型 ID 见
 [`docs/macos_mlx.md`](docs/macos_mlx.md)。

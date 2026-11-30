@@ -1,6 +1,6 @@
 # coding=utf-8
 """Ground-up MLX (Apple Silicon) reimplementation of the Hunyuan dense v1
-decoder used by the HY-MT translation model (tencent/Hy-MT2-1.8B).
+decoder used by the HY-MT translation model (tencent/Hy-MT3-1.8B).
 
 Does not depend on the upstream `transformers` model code at runtime. Shapes are
 read from the checkpoint ``config.json``. Quality is gated by chrF against the

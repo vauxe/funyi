@@ -55,15 +55,9 @@ validated single-user profile by default.
   W8A16 is OFF for streaming: its fp32 Triton GEMM slows
   multi-token prefill ~3x at equal CER (streaming is prefill-bound). W8A16 stays
   opt-in for the decode-bound offline path.
-- Translation (HY-MT) default has W8A16 ON (`--translation-w8a16`, on gate/up
-  with the cuBLAS prefill GEMM) and `fused_rmsnorm` ON
-  (`--translation-fused-rmsnorm`, ~1.12x more, stacks with W8A16; passes the chrF
-  golden equal-or-better every direction). HY-MT is decode-bound, so W8A16 cuts
-  per-token decode ~1.12x and is quality-safe: against the stock-model golden funyi is
-  statistically indistinguishable in all directions (1200 opus cases, paired chrF
-  deltas within noise, 84% byte-identical, 0 new errors); W8A16's own effect is
-  mean chrF2 drop -0.11. This is the decode-bound mirror of the prefill-bound
-  streaming case above.
+- Translation defaults to `tencent/Hy-MT3-1.8B` with greedy decode.
+  CUDA uses fixed-mask decode, fused RMSNorm and W8A16 on gate/up when Triton is
+  available.
 - ASR W8A16 means fused qkv/gate_up only. HY-MT W8A16 means gate/up
   projections only.
 

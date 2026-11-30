@@ -144,15 +144,7 @@ class MLXHunyuanForCausalLM(nn.Module):
         matching transformers' RepetitionPenaltyLogitsProcessor, so output tracks
         the HY-MT reference (do_sample=False, repetition_penalty=1.05).
 
-        Pipelined greedy loop (mlx-lm style): step i+1's forward is enqueued
-        on-device before token i is synced with ``.item()``, which overlaps GPU
-        compute with the host read. The hidden gap is a fixed ~1.5 ms/token, so
-        on HY-MT's large decode (measured ~1% on Hy-MT2-1.8B-4bit on M1) the
-        win is small; the loop is kept pipelined for parity with the ASR loop
-        since it is never slower (the old fresh-thread async_eval failure no
-        longer reproduces on current MLX, and by decode time the worker thread
-        has already run synchronous evals). Greedy output is identical to the
-        synchronous loop -- same ops, same order.
+        Enqueue the next forward before reading the current token on the host.
         The repetition penalty is kept on-device as a vocab-sized ``seen_mask``
         updated by scatter from the on-device token id, matching transformers'
         RepetitionPenaltyLogitsProcessor over prompt + generated; the scatter for

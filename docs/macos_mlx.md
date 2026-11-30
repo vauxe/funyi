@@ -26,8 +26,7 @@ release quality is still gated locally by the same goldens as the CUDA path.
 | ASR | `mlx-community/Qwen3-ASR-1.7B-4bit` | `--model` | Lower-memory 1.7B checkpoint. |
 | Forced aligner | `Qwen/Qwen3-ForcedAligner-0.6B` | `--timestamp-model` | Default timestamp model. |
 | Forced aligner | `mlx-community/Qwen3-ForcedAligner-0.6B-4bit` | `--timestamp-model` | Lower-memory timestamp model. |
-| Translation | `tencent/Hy-MT2-1.8B` | `--translation-model` | Default translation model. |
-| Translation | `mlx-community/Hy-MT2-1.8B-4bit` | `--translation-model` | Lower-memory translation model. |
+| Translation | `tencent/Hy-MT3-1.8B` | `--translation-model` | Default translation model. |
 
 The Qwen ASR checkpoints share `qwen3_asr_runtime/mlx_qwen3_asr/` plus
 `qwen3_asr_runtime/mlx_common/`. The forced aligner reuses that Qwen ASR model
@@ -49,8 +48,7 @@ run:
 ```bash
 ./scripts/start_backend.sh \
   --model mlx-community/Qwen3-ASR-0.6B-4bit \
-  --timestamp-model mlx-community/Qwen3-ForcedAligner-0.6B-4bit \
-  --translation-model mlx-community/Hy-MT2-1.8B-4bit
+  --timestamp-model mlx-community/Qwen3-ForcedAligner-0.6B-4bit
 ```
 
 Use `--model mlx-community/Qwen3-ASR-1.7B-4bit` for the 1.7B 4-bit ASR variant.
@@ -78,7 +76,7 @@ Use local model directories instead of Hugging Face ids:
 ./scripts/start_backend.sh \
   --model /path/to/Qwen3-ASR-1.7B \
   --timestamp-model /path/to/Qwen3-ForcedAligner-0.6B \
-  --translation-model /path/to/Hy-MT2-1.8B
+  --translation-model /path/to/Hy-MT3-1.8B
 ```
 
 Missing Hugging Face models are downloaded during startup and reused from the

@@ -76,7 +76,7 @@ development.
 |---|---|---|
 | ASR | `Qwen/Qwen3-ASR-1.7B` | `--model` |
 | Timestamps | `Qwen/Qwen3-ForcedAligner-0.6B` | `--timestamp-model` |
-| Translation | `tencent/Hy-MT2-1.8B` | `--translation-model` |
+| Translation | `tencent/Hy-MT3-1.8B` | `--translation-model` |
 
 Restart the backend after changing models. Apple Silicon MLX model IDs are in
 [`docs/macos_mlx.md`](docs/macos_mlx.md).

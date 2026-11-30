@@ -197,11 +197,11 @@ test("keeps running session open after non-fatal service command error", async (
   const harness = createHarness();
   await startRunningSession(harness);
 
-  await harness.clients[0]!.emit({ type: "error", error: "Unsupported target_language: Swedish." });
+  await harness.clients[0]!.emit({ type: "error", error: "Unsupported target_language: Klingon." });
 
   assert.equal(harness.session.getState(), "running");
   assert.equal(harness.clients[0]!.closed, false);
-  assert.equal(harness.statuses.get("connectionStatus"), "Unsupported target_language: Swedish.");
+  assert.equal(harness.statuses.get("connectionStatus"), "Unsupported target_language: Klingon.");
 });
 
 test("fatal service errors abort the active session", async () => {

@@ -61,27 +61,12 @@ only way quantization helps the streaming path.
 Roofline rule (validated on three paths): **decode-bound → W8A16 helps; prefill/
 compute-bound → W8A16 hurts** (fp32 Triton GEMM). (1) ASR offline = decode-bound
 → W8A16 helps (opt-in). (2) ASR streaming = prefill-bound → W8A16 hurts, off. (3)
-Translation HY-MT = decode-bound. The default Hy-MT2 service profile is
-`fixed_mask` decode + W8A16 (gate/up) + `fused_rmsnorm`.
+Hy-MT3-1.8B uses `fixed_mask` decode, W8A16 on gate/up when Triton is available,
+and fused RMSNorm on CUDA. The service caps translations at 256 generated
+tokens. See `@docs/realtime_translation_design.md` for the stock-model golden
+and quality gate.
 
-Hy-MT2 validation on 1200 opus cases (discrete GPU, batch-1 single-user decode,
-2026-05-31):
-
-- stock Transformers golden: `644.07s`;
-- runtime `generate`: `232.44s`, no new errors, mean chrF drop `0.164`;
-- runtime full stack: `161.45s`, no new errors, one new length warning, mean chrF
-  drop `0.0279`;
-- steady-state ablation: `fixed_mask` **~1.19x** vs `generate`, W8A16 **~1.12x**
-  vs `fixed_mask`, `fused_rmsnorm` **~1.13x** vs `fixed_mask`, full stack
-  **~1.51x** vs `generate`.
-
-The service's 256-token translation limit is a runaway/latency safety bound, **not** a
-speedup: it never binds on subtitle-length text (max 75 tok over 240 cases), so
-512→256 changes nothing on real workloads.
-See `@docs/realtime_translation_design.md` for the translation golden/gate
-workflow.
-Only HY-MT gate/up are quantized; q/k/v/o/down under-occupy the int8 GEMV and
-were rejected. The forced aligner is a single prefill forward (no decode) →
+The forced aligner is a single prefill forward (no decode) →
 prefill-bound → do **not** apply W8A16.
 Its real win is **fused RMSNorm** (same patch as the ASR path),
 default-on via `--timestamp-fused`: **~1.4x** on the per-segment align forward

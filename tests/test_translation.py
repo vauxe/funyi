@@ -154,8 +154,8 @@ class TestTranslationPrompt:
 
 
 class TestHYMTTranslator:
-    def test_default_model_is_hymt2_with_optimized_decode(self) -> None:
-        assert DEFAULT_HYMT_MODEL == "tencent/Hy-MT2-1.8B"
+    def test_default_model_is_hymt3_with_optimized_decode(self) -> None:
+        assert DEFAULT_HYMT_MODEL == "tencent/Hy-MT3-1.8B"
         assert DEFAULT_HYMT_DECODE_BACKEND == "fixed_mask"
         assert DEFAULT_HYMT_W8A16
         assert DEFAULT_HYMT_FUSED_RMSNORM
@@ -187,7 +187,7 @@ class TestHYMTTranslator:
         assert translator.w8a16_patch_count == 2
         assert translator.fused_rmsnorm_patch_count == 3
 
-    def test_pinned_transformers_has_native_hymt2_model_mapping(self) -> None:
+    def test_pinned_transformers_has_native_hymt3_model_mapping(self) -> None:
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
         from transformers.models.auto.modeling_auto import (
             MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
@@ -231,7 +231,6 @@ class TestHYMTTranslator:
         from_tokenizer.assert_called_once()
         from_model.assert_called_once()
         assert from_tokenizer.call_args.kwargs["trust_remote_code"] is False
-        assert from_tokenizer.call_args.kwargs["fix_mistral_regex"] is True
         assert from_model.call_args.kwargs["trust_remote_code"] is False
         assert (
             from_model.call_args.kwargs["attn_implementation"]
@@ -298,7 +297,7 @@ class TestHYMTTranslator:
         assert result.prompt_tokens == 3
         assert result.generated_tokens == 2
         assert tokenizer.decoded_ids == [21, 22]
-        assert not tokenizer.add_generation_prompt
+        assert tokenizer.add_generation_prompt
         assert model.generate_kwargs["max_new_tokens"] == 7
         assert not model.generate_kwargs["do_sample"]
         assert model.generate_kwargs["cache_implementation"] == "static"

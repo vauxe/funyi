@@ -203,15 +203,11 @@ optional stable-batching path with the same target/source language contract.
 Runtime calls both through the single `TranslationModelActor` thread. Load the
 model once at startup and never download weights from request handling.
 
-Default runtime path when translation is enabled:
-
-- model: `tencent/Hy-MT2-1.8B`;
-- attention: `sdpa`;
-- decode backend: `fixed_mask`;
-- `trust_remote_code`: off; the pinned Transformers dependency has native
-  `hunyuan_v1_dense` support;
-- W8A16 on gate/up and fused RMSNorm: on, validated against the Hy-MT2 stock
-  golden.
+Translation defaults to `tencent/Hy-MT3-1.8B` with greedy generation, a repetition
+penalty of 1.05, and the assistant marker from the checkpoint's chat template.
+The pinned Transformers version loads `hunyuan_v1_dense` with
+`trust_remote_code` disabled. The CUDA profile uses `sdpa`, `fixed_mask` decode,
+fused RMSNorm, and W8A16 on gate/up when Triton is available.
 
 Prompt, sampling, tokenizer/model, or decode-path changes require the
 translation quality gate. Protocol/runtime-only changes do not.
@@ -237,9 +233,9 @@ itself.
   surgery, or W8A16 -- sharing only the prompt and tokenization. funyi's runtime
   is gated against this golden, so the gate proves funyi reproduces the ORIGINAL
   model, not merely that it is self-consistent.
-- opus-100 references are loose subtitle alignments, so absolute chrF is
-  unreliable; the gate uses only the paired delta vs the golden, which cancels
-  reference noise.
+- References are the target-language texts from OPUS-100's existing sentence
+  pairs. The gate scores the runtime and stock model against the same reference
+  and uses the paired chrF difference to reduce the effect of alignment noise.
 
 What it gates, in `--quality-baseline-json` (baseline-regression) mode:
 
@@ -272,9 +268,9 @@ it, then human-read the biggest movers):
     # is missing or intentionally refreshed
     uv run --with pyarrow python tools/fetch_opus_eval.py \
       --output local_data/opus_mt_eval.jsonl
-    # immutable Hy-MT2 commit; use the Hugging Face id when passing a revision
-    MODEL=tencent/Hy-MT2-1.8B
-    MODEL_REVISION=0123456789abcdef0123456789abcdef01234567
+    # immutable Hy-MT3 commit; use the Hugging Face id when passing a revision
+    MODEL=tencent/Hy-MT3-1.8B
+    MODEL_REVISION=3e6f986e50bc409f31168973183bf653b236174d
     # golden, from the unmodified stock model (regenerate when the eval set or
     # upstream model revision changes)
     uv run python tools/gen_translation_golden.py \
@@ -282,20 +278,20 @@ it, then human-read the biggest movers):
       --model-revision "$MODEL_REVISION" \
       --allow-download \
       --dataset local_data/opus_mt_eval.jsonl \
-      --output local_goldens/translation/opus_mt2_official_golden.json
+      --output local_goldens/translation/opus_mt3_official_golden.json
     # default HYMTTranslator profile gated against the stock golden
     uv run python tools/gate_translation.py \
       --model "$MODEL" \
       --model-revision "$MODEL_REVISION" \
       --allow-download \
       --dataset local_data/opus_mt_eval.jsonl \
-      --quality-baseline-json local_goldens/translation/opus_mt2_official_golden.json \
+      --quality-baseline-json local_goldens/translation/opus_mt3_official_golden.json \
       --max-mean-chrf-drop 0.5 \
-      --worst-output local_goldens/translation/opus_mt2_funyi_vs_golden_worst.json
+      --worst-output local_goldens/translation/opus_mt3_funyi_vs_golden_worst.json
 
 For a pre-downloaded local directory, first download the same revision to
-`local_data/models/Hy-MT2-1.8B`, then run both model commands with
-`--model local_data/models/Hy-MT2-1.8B` and omit `--model-revision`. Existing
+`local_data/models/Hy-MT3-1.8B`, then run both model commands with
+`--model local_data/models/Hy-MT3-1.8B` and omit `--model-revision`. Existing
 local paths are treated as explicit contents; the revision flag is only applied
 to Hugging Face model ids.
 
@@ -313,12 +309,10 @@ The service uses a fixed 256-token latency/runaway cap.
 The model quality gate above uses the translator default `512` unless that cap is
 the change being tested.
 
-Current Hy-MT2 reference point (1200 cases): default optimized translator
-profile passes the stock golden gate with 0 new errors, one quality-gate length
-warning, 8 notably changed cases, and mean chrF drop `0.0279` (threshold `0.5`).
-The expected non-failing `run_config_diff` warning is separate. Read the
-`--worst-output` dump per direction before trusting a new run -- the metric
-cannot see adequacy.
+The default CUDA profile passed the 1,200-case gate against stock
+Hy-MT3-1.8B with zero new quality errors and two new warnings.
+The largest per-direction mean chrF2 drop was 0.1339 for Chinese to English,
+within the 0.5-point threshold.
 
 Private audio, transcripts, and generated outputs stay in `local_data/`,
 `local_goldens/`, or `/tmp`.

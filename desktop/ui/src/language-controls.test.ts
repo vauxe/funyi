@@ -31,7 +31,7 @@ test("renders language selectors with stable defaults", () => {
   );
   assert.equal(
     translationTarget.children.some((option) => option.value === "Swedish"),
-    false,
+    true,
   );
   assert.equal(controls.asrLanguage, null);
   assert.equal(controls.targetLanguage, "");

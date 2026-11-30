@@ -24,7 +24,8 @@ class FakeTokenizer:
         add_generation_prompt: bool,
         return_tensors: str,
     ) -> torch.Tensor:
-        del messages, tokenize, add_generation_prompt, return_tensors
+        del messages, tokenize, return_tensors
+        assert add_generation_prompt
         return torch.tensor([[10, 11]], dtype=torch.long)
 
     def decode(self, token_ids: list[int], *, skip_special_tokens: bool) -> str:

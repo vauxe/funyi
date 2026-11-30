@@ -2135,15 +2135,15 @@ def _parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Apply W8A16 to HY-MT gate/up linears. Enabled by default for the "
-        "validated CUDA Hy-MT2 translation profile when Triton is available; "
+        "CUDA translation profile when Triton is available; "
         "pass --no-translation-w8a16 to disable.",
     )
     parser.add_argument(
         "--translation-fused-rmsnorm",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Apply fused F.rms_norm to HY-MT. Enabled by default for the validated "
-        "CUDA Hy-MT2 translation profile; pass --no-translation-fused-rmsnorm to disable.",
+        help="Apply fused F.rms_norm to HY-MT. Enabled by default on CUDA; "
+        "pass --no-translation-fused-rmsnorm to disable.",
     )
     args = parser.parse_args()
     args.vad_mode = PASSTHROUGH_VAD_MODE if args.no_vad else DEFAULT_VAD_MODE
