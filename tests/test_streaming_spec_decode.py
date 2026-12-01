@@ -109,6 +109,21 @@ class TestStreamingSpecDraft:
         assert state.spec_decode_stats["spec_trimmed_attempt_steps"] == 1
         assert state.spec_decode_stats["spec_accepted_tokens"] == 1
 
+    def test_initial_draft_is_verified_without_a_fixed_prefix(self) -> None:
+        backend = FakeBackend()
+        backend._early_draft_width = 3
+        model = Qwen3ASRModel(backend_runtime=backend, max_new_tokens=8)
+        state = model.init_streaming_state(language="Chinese", spec_decode=True)
+        state._raw_decoded = "abcdef"
+        state.chunk_id = 1
+
+        model._run_streaming_decode_step(state)
+
+        assert backend.draft_calls == [
+            {"prompt": state.prompt_raw, "draft_ids": [ord("a"), ord("b"), ord("c")]}
+        ]
+        assert state.text == "G"
+
     def test_rolling_window_advances_audio_trim_cursor(self) -> None:
         backend = FakeBackend()
         model = Qwen3ASRModel(backend_runtime=backend, max_new_tokens=8)

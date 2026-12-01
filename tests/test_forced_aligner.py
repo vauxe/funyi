@@ -508,6 +508,80 @@ class TestForcedAlignerBackend:
 
 class TestAudioEncoder:
     @pytest.mark.parametrize(
+        ("implementation", "lengths", "window_size"),
+        [
+            ("sdpa", (5,), None),
+            ("sdpa", (7, 7), 7),
+            ("sdpa", (7, 7, 3), 7),
+            ("sdpa", (6, 2, 7), None),
+            ("eager", (6, 2, 7), None),
+        ],
+    )
+    def test_encoder_attention_matches_independent_windows(
+        self, implementation: str, lengths: tuple[int, ...], window_size: int | None
+    ) -> None:
+        torch.manual_seed(231)
+        config = Qwen3ASRAudioEncoderConfig(
+            d_model=16,
+            encoder_layers=2,
+            encoder_attention_heads=4,
+            encoder_ffn_dim=32,
+            output_dim=16,
+            max_source_positions=32,
+            _attn_implementation=implementation,
+        )
+        encoder = Qwen3ASRAudioEncoder(config).eval()
+        hidden_states = torch.randn(sum(lengths), config.d_model)
+        boundaries = torch.tensor((0, *lengths), dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+
+        with torch.inference_mode():
+            expected = torch.cat(
+                [
+                    encoder._forward_encoder_core(
+                        window, torch.tensor([0, length], dtype=torch.int32)
+                    )
+                    for window, length in zip(
+                        hidden_states.split(lengths), lengths, strict=True
+                    )
+                ]
+            )
+            actual = encoder._forward_encoder_core(
+                hidden_states, boundaries, window_size
+            )
+
+        torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("feature_len", [17, 100, 101, 199, 405])
+    def test_single_audio_slice_matches_masked_forward(self, feature_len: int) -> None:
+        torch.manual_seed(231)
+        config = Qwen3ASRAudioEncoderConfig(
+            num_mel_bins=8,
+            d_model=16,
+            encoder_layers=2,
+            encoder_attention_heads=4,
+            encoder_ffn_dim=32,
+            downsample_hidden_size=4,
+            output_dim=16,
+            n_window=50,
+            n_window_infer=200,
+            conv_chunksize=2,
+            max_source_positions=32,
+            _attn_implementation="eager",
+        )
+        encoder = Qwen3ASRAudioEncoder(config).eval()
+        features = torch.randn(config.num_mel_bins, feature_len)
+
+        with torch.inference_mode():
+            expected = encoder(
+                features, feature_lens=torch.tensor([feature_len])
+            ).last_hidden_state
+            actual = encoder._forward_single_audio(features, feature_len)
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
         ("case_index", "feature_len"),
         list(enumerate(AUDIO_ENCODER_FEATURE_LENS)),
         ids=[

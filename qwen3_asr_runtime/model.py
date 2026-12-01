@@ -471,6 +471,15 @@ class Qwen3ASRModel:
         self, state: ASRStreamingState
     ) -> StreamingPrefixPlan:
         if state.chunk_id < state.unfixed_chunk_num:
+            width = getattr(self.backend_runtime, "_early_draft_width", 0)
+            if (
+                state.spec_decode
+                and state._raw_decoded
+                and 0 < width <= min(state.unfixed_token_num, self.max_new_tokens)
+            ):
+                draft = self.backend_runtime.encode_text(state._raw_decoded)[:width]
+                if len(draft) == width:
+                    return StreamingPrefixPlan(prefix="", draft_ids=draft)
             return StreamingPrefixPlan(prefix="", draft_ids=[])
 
         cur_ids = self.backend_runtime.encode_text(state._raw_decoded)

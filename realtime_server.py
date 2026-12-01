@@ -2021,6 +2021,11 @@ def _parse_args() -> argparse.Namespace:
         "--fused-linears", action=argparse.BooleanOptionalAction, default=None
     )
     parser.add_argument(
+        "--audio-qkv-fusion",
+        action="store_true",
+        help="Fuse audio-encoder QKV projections in the Transformers backend.",
+    )
+    parser.add_argument(
         "--w8a16",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -2407,6 +2412,8 @@ def _build_model_load(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
         # still helps the decode-bound offline path, where it stays opt-in.
         "quantized_linears": _default_w8a16_flag(args.w8a16, uses_cuda=uses_cuda),
     }
+    if args.audio_qkv_fusion:
+        load_kwargs["audio_qkv_fusion"] = True
     if device_map:
         load_kwargs["device_map"] = device_map
     if dtype is not None:
@@ -2670,6 +2677,8 @@ def _prewarm_realtime_cuda_graph(model: Any) -> bool:
 def _prepare_cuda_graph_runtime(model: Any, args: argparse.Namespace) -> None:
     if not _cuda_graph_enabled(args):
         return
+    from qwen3_asr_runtime.backends.transformers import TransformersASRBackend
+
     started = time.perf_counter()
     _LOGGER.info(
         "Prewarming ASR cuda graph language=%s window_sec=%.1f prefix_tokens=%d",
@@ -2677,9 +2686,30 @@ def _prepare_cuda_graph_runtime(model: Any, args: argparse.Namespace) -> None:
         _SERVICE_CUDA_GRAPH_PREWARM_WINDOW_SEC,
         _SERVICE_CUDA_GRAPH_PREWARM_PREFIX_TOKENS,
     )
+    backend = getattr(model, "backend_runtime", None)
+    stream = None
+    if (
+        isinstance(backend, TransformersASRBackend)
+        and str(args.translation_model or "").strip()
+    ):
+        stream = backend._prepare_realtime_cuda_stream()
+        if stream is not None:
+            import torch
+
+            # Prewarm and inference run on this same single-worker ASR executor.
+            torch.cuda.set_stream(stream)
     if not _prewarm_realtime_cuda_graph(model):
         raise RuntimeError(
             "cuda graph prewarm is required but this backend does not support it"
+        )
+    if stream is not None:
+        streaming = model.low_latency_preset_kwargs()
+        backend._prewarm_realtime_start(
+            prompt=model._build_text_prompt(
+                context="", force_language=_SERVICE_CUDA_GRAPH_PREWARM_LANGUAGE
+            ),
+            step_samples=round(streaming["chunk_size_sec"] * SAMPLE_RATE),
+            unfixed_steps=streaming["unfixed_chunk_num"],
         )
     _LOGGER.info(
         "Prewarmed ASR cuda graph language=%s wall_ms=%d",
@@ -2815,6 +2845,11 @@ def _run_service(
             _prewarm_translation_runtime(translation_actor, translation_service_config)
         if timestamp_actor is not None:
             _prewarm_timestamp_runtime(timestamp_actor)
+        if _cuda_graph_enabled(args):
+            import torch
+
+            # Return idle prewarm allocations before admitting the first session.
+            torch.cuda.empty_cache()
     except Exception:
         if translation_actor is not None:
             translation_actor.close(wait=True)

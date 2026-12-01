@@ -14,16 +14,18 @@ validated single-user service profile.
 | `flashinfer=True` | `--flashinfer` | decode attention |
 | `fused_rmsnorm=True` | `--fused-rmsnorm` | `F.rms_norm` |
 | `fused_linears=True` | `--fused-linears` | fused qkv and gate/up |
+| `audio_qkv_fusion=True` | `--audio-qkv-fusion` | fused audio encoder QKV, opt-in |
 | `quantized_linears=True` | `--quantized-linears` in tools, `--w8a16` for service ASR | W8A16 qkv/gate_up |
 
 Rules:
 
 - This table is for ASR model-load flags. HY-MT translation has separate
   service flags (`--translation-w8a16`, `--translation-fused-rmsnorm`).
-- FlashInfer only uses a custom kernel for single-token text decode. Text
-  prefill and audio-encoder attention still enter the same attention dispatcher,
-  then fall back to SDPA; keep this route because direct SDPA/FA2 dispatch was
-  slower on the live profile.
+- The native SM120 text decoder reads the occupied portion of the static cache
+  through a position-aware Triton kernel. Other FlashInfer paths use SDPA when
+  provided an explicit mask and FlashInfer for unmasked single-token attention.
+  Text prefill uses SDPA. The audio encoder uses its own window boundaries
+  for grouped SDPA or FlashAttention varlen.
 - W8A16 requires `fused_linears=True`.
 - `lm_head` stays BF16.
 - Keep HND StaticCache layout.
@@ -860,6 +862,284 @@ output tokens per weight read. The continuous scan provides a measured
 reference for the current byte count. The bandwidth-derived number accounts
 only for weight and index traffic.
 
+## ASR single-request decode on CUDA
+
+Static-cache capacity can exceed the number of tokens the model has seen.
+The native decoder uses the device-side cache position to limit both the
+KV loads and the softmax. Generic FlashInfer CUDA graph decode passes an
+explicit mask to SDPA. The native prefill copy writes only the occupied
+prefix. Rejected draft slots stay outside the live range and are overwritten
+as decode advances.
+
+Twelve real Chinese and Japanese excerpts returned the same tokens using
+the smaller cache buckets and a 1,024-slot cache. Ten also matched dynamic
+KV generation. Ten checks that accepted part of a draft matched across
+cache capacities. One of those differed from generation without a draft.
+
+Audio QKV fusion concatenates the three biased projections and feeds their
+views into the existing attention implementation. On an SM120 test GPU, the
+20-second audio core replay median went from 2.26 to 2.00 ms in a paired comparison.
+All 16 Chinese and Japanese windows from 0.5 to 20 seconds returned the same
+BF16 encoder output bits. The full-service trials matched the stable
+transcriptions and translations. The largest timestamp difference, 1.6
+seconds, occurred in a sung passage included in the Japanese dialogue
+fixture. The legacy path also showed that difference on repeat. Outside the
+passage, all compared runs returned the same final Japanese timestamps.
+The service flag is opt-in.
+
+The same sung passage accounts for the two extra character edits in the
+cache fix's Japanese CER comparison (54 versus 56 edits over 240 reference
+characters). With the passage excluded from the hypotheses and the
+reference, both paths scored 41 edits over 214 characters.
+
+### Audio attention windows
+
+The Transformers audio encoder now keeps attention inside the boundaries
+produced by its front end. Qwen3-ASR-1.7B uses 104-token windows for groups of
+eight seconds of audio. SDPA batches the full windows and processes the final
+partial window at its actual length. The one-window path uses its existing
+attention implementation. FlashAttention varlen consumes the cumulative
+boundaries, and other paths share one block-diagonal mask across the encoder
+layers. CUDA graph replay also matches the window width for grouped SDPA.
+
+Paired BF16 offline measurements on an SM120 test GPU used the same checkpoint,
+decode settings, and punctuation-stripped CER against the available subtitles.
+Each time is the median of three warm transcriptions.
+
+| Audio | CER before | CER with windows | Time before | Time with windows |
+| --- | ---: | ---: | ---: | ---: |
+| Chinese, 300 s | 12.45% | 7.45% | 2.775 s | 2.772 s |
+| Chinese, a separate 300 s excerpt | 13.12% | 4.86% | 2.992 s | 3.042 s |
+| Japanese, 49.5 s dialogue with song removed | 19.43% | 18.48% | 0.426 s | 0.439 s |
+| Japanese, independent 300 s recording | 37.72% | 11.48% | 6.249 s | 2.643 s |
+
+Peak Torch allocation and reservation were equal across the paired runs.
+The Japanese 300-second hypothesis increased from 1,082 to 1,500 normalized
+characters on a 1,498-character reference. On 92 shorter Japanese broadcast
+clips, the aggregate edit count went from 635 to 633 over 2,344 reference
+characters.
+
+The 600-second WebSocket pair with ASR, timestamps, and translation took
+34.29 and 34.59 s. Update-gap p95 was 57 and 58 ms. Both runs returned the
+same transcript and 230 stable translations, and every segment aligned.
+Three timestamp endpoints differed by at most 80 ms. Sampled whole-GPU
+memory above idle differed by 2 MiB. The 49.5-second Japanese WebSocket
+pair returned identical final text, timestamps, and all 28 stable
+translations.
+
+### Text decode changes
+
+The replayed ASR graph selects the next token and advances the cache and
+RoPE positions. The generic decode graph also advances the attention mask.
+When a FlashInfer graph is already captured, replay can start with the
+first decode step. First steps for other attention implementations still
+use the eager sliced mask. On SM120 with
+Triton, the previous cache transfer copied the valid prefix and cleared the
+unused slots in the same pass. The CUDA service releases unused allocator
+blocks once after model prewarm.
+
+On an SM120 test GPU, a warmed 60-second Chinese input took about 0.69 s before
+the change and 0.68 s after it. The live20 update median fell from about 49 ms to
+40 ms, with roughly the same peak CUDA allocation. The optimized path
+produced identical transcripts for 72 Chinese and Japanese excerpts.
+Single-token graph replay still takes about 3.5 ms. A 3.44 GB contiguous
+memory read at the measured 1.69 TB/s takes about 2.0 ms and provides a
+bandwidth reference for the dense BF16 decoder.
+
+On SM120, the single-token BF16 FlashInfer path with fused linears and
+RMSNorm combines residual addition with RMSNorm. A second kernel handles
+Q/K normalization, RoPE, and the K/V cache write. Triton reuses its split
+attention scratch across decoder layers and limits reads to the active
+cache positions.
+Prefill follows the normal Transformers forward.
+
+On the SM120 test GPU, interleaved runs put graph replay at about 3.53 ms per
+token before the fusion and 2.91 ms after it. Warmed 60-second transcription took
+0.675 s and 0.554 s, respectively. A read-only graph scanning the actual
+3.44 GB of weight matrices in decode order took 2.14 ms.
+
+All 72 comparison excerpts produced the same text. In four fast-feed
+WebSocket runs, all 24 timestamps and stable translations matched. The
+ASR-only benchmark reserved 32 MiB less at peak. With translation and
+alignment loaded, the peak reservation fell by 14–28 MiB. Median full-service
+elapsed time in the fast-feed runs was 6.79 s before and 7.14 s after.
+
+### Packed vocabulary on SM120
+
+On SM120, `packed_vocabulary=True` opts in to lossless storage of the shared
+BF16 token embedding and vocabulary projection. Use it with
+`cuda_graph=True`, `flashinfer=True`, `fused_rmsnorm=True`, and
+`fused_linears=True`. The profiler accepts the equivalent
+`--packed-vocabulary` flag.
+
+The shared vocabulary occupied 474 MB instead of 622 MB. In paired runs on the
+SM120 test GPU, warmed transcription of the same 60-second audio went from 0.572 s to
+0.543 s. Median graph replay went from 2.90 ms to 2.80 ms per token. Peak
+allocation fell by 141 MiB and peak reservation fell by 176 MiB. The 72
+comparison transcripts matched exactly. Reading the 3.29 GB of decoder
+weights and packing metadata in decode order took 2.06 ms per pass.
+
+An experiment packing all text projections reduced their stored weights from
+3.44 GB to 2.62 GB and reached about 445 token/s. Its FP32 accumulation order
+changed the result on two Japanese excerpts enough to fail the CER gate.
+
+### Single-token RoPE and SwiGLU
+
+On SM120, the native BF16 decoder computes the rotary rows once from the
+position shared by all three axes. One kernel applies SwiGLU after each
+fused dense gate/up projection. It rounds the SiLU result to BF16 before
+multiplying and reuses the gate half of the projection buffer. The native
+FlashInfer path advances the cache and rotary positions together and skips
+the unused decode-mask writes.
+
+On an SM120 test GPU, the median GPU replay time across two runs per version and
+three initial cache positions went from 2.745 to 2.682 ms/token. A read-only
+scan of the same 3.29 GB of weights and indices took 2.05 ms. Dividing that
+byte count by the rated bandwidth gives a weight-read estimate of 1.84 ms.
+PyTorch `mv` and `bmm` matched the current linear projections on the measured
+weights and activations and gave the same GPU timings.
+
+For a warmed 60-second offline transcription, the two baseline medians
+were 0.503 and 0.533 s and the two candidate medians were 0.525 and
+0.499 s. Each run measured ten calls after warmup and returned the same
+text.
+
+Four Chinese and Japanese streaming excerpts, 72 offline excerpts, and
+a 60-second offline fallback matched the baseline text exactly. All eight
+offline official-golden CER values matched. In the WebSocket comparison, all
+twelve runs matched the same transcript, 24 segment timestamps, 24 stable
+translations, and 7.91% punctuation-stripped CER against SRT. With zero
+client send delay, median elapsed time was 3.85 s before and 3.92 s after
+across four runs per version. Median update-gap p95 was 82 and 81 ms.
+With 20 ms send delay, two runs per version had medians of 3.70 and 4.04 s.
+All runs sampled the same 14,580 MiB peak whole-GPU usage, and peak CUDA
+reservation was identical.
+
+### Live20 prefill
+
+Single-audio inference computes chunk boundaries on the CPU and slices the
+valid convolution outputs at the final chunk. The single-request CUDA path
+leaves the feature mask on the CPU, where it is reduced to a length. On
+SM120, BF16 text prefill keeps the Torch Q/K norms and applies RoPE in one
+kernel that preserves the intermediate rounding and tensor layout.
+
+In matched 0.5-second updates across three 30-second excerpts, the median
+paired saving was 4.1–4.2 ms per update after the 20-second window filled.
+The final runtime produced identical update histories and final text on four
+Chinese and Japanese streaming checks, and identical text on 12 offline
+excerpts. Four 60-second WebSocket runs matched their transcript, 24 aligned
+segments, and 24 stable translations. The measured peak CUDA reservation
+was unchanged for isolated ASR and 8 MiB lower in the full-service runs.
+The full-service allocation peak was 1.6 MiB higher. Median update-gap p95
+was 131 ms before and 126 ms after, with median fast-feed elapsed times of
+6.43 s and 6.61 s. In a CUDA trace of twelve steady-state updates, the
+sum of kernel durations per update fell from 22.4 ms to 21.6 ms.
+
+The CUDA graph input path casts floating-point tensors on the host and uploads
+from pinned host memory without waiting between copies. On a warmed SM120
+BF16 decode graph, each prefill layer writes its K/V into the existing decode
+cache while attention consumes the original variable-length K/V tensors.
+The earlier decode path cleared rejected draft slots before the next step.
+
+On an SM120 test GPU, two 60-second fast-feed WebSocket runs per version with
+transcription, timestamps, and translation took 6.49–6.72 s before these two
+changes and 5.87–5.96 s after them. Median update-gap p95 fell from 126.5 ms
+to 117 ms. Across the runs, peak CUDA allocation fell by 9.7 MiB and peak
+reservation fell by 6 MiB, measured after service prewarm. The final text,
+all 24 aligned segments, and all 24 stable translations matched across runs.
+Four 30-second Chinese and Japanese live20 checks matched every update.
+Isolated ASR reserved 50 MiB less at the same allocation peak. Twelve
+offline excerpts also matched the baseline text.
+
+With translation enabled, the SM120 BF16 realtime service packs the shared
+vocabulary during prewarm if it saves enough space for a dedicated CUDA stream.
+The ASR worker uses that stream for capture and inference.
+For up to 16 draft verification rows, a tensor-core kernel reconstructs
+BF16 tiles in registers and multiplies them directly. Embedding lookup uses
+the prompt length at runtime, so different window lengths share the same
+compiled kernel. The original offline opt-in retains the cuBLAS path for
+multi-row projections. Short realtime projections can differ in BF16 rounding.
+
+In six 60-second fast-feed WebSocket runs per version on an SM120 test GPU, the
+median elapsed time fell from 6.12 s to 5.50 s. The median update-gap p95
+fell from 113.5 ms to 94 ms. Peak CUDA allocation fell by 150 MiB and peak
+reservation fell by 44 MiB. All runs produced the same final transcript,
+24 aligned segments, and 24 stable translations. Four Chinese and Japanese
+streaming excerpts matched at every update. The 84 short offline excerpts
+and one 60-second offline fallback also matched exactly.
+
+The dedicated SM120 ASR worker also prewarms the exact audio encoder shapes
+in its first attention window and the text prefill lengths before draft
+verification starts. It derives those shapes from the live step size, audio
+configuration, and tokenizer. The graphs reuse the audio encoder's staging
+buffers and graph pool on the same worker stream. Each replay uses the same
+sequence length as eager inference. The audio convolution stages also reuse
+their output tensors for GELU in CUDA inference mode.
+
+In six 60-second fast-feed WebSocket runs per version on an SM120 test GPU,
+median elapsed time fell from 5.46 s to 3.93 s and median update-gap p95 fell from
+89 ms to 75.5 ms. Peak CUDA allocation was about 0.1 MiB lower, peak reservation
+fell by 50 MiB, and the whole-GPU peak sampled every 150 ms fell by 24 MiB.
+ASR prewarm increased by about 0.9 s across the measured fresh starts.
+All transcripts and stable translations matched. Every run aligned 24
+segments. One candidate run reported an 80 ms difference in one segment's
+end time. The aggregate reference timing metrics matched. Four Chinese and
+Japanese streaming excerpts, 72 offline excerpts, and one 60-second offline
+fallback matched exactly.
+A separate run with an empty Triton cache completed in 3.90 s and matched
+the baseline output.
+
+The same realtime profile prewarms text verification shapes for a
+three-token draft. During the initial unfixed chunks, a full draft from
+the previous update is verified against the current audio with an empty
+fixed prefix. The existing non-default ASR stream also runs the warmup for
+the audio encoder and token decode graphs, so both reuse its cuBLAS workspace.
+
+With zero client send delay on an SM120 test GPU, six 60-second WebSocket runs
+per version had median elapsed times of 4.20 s and 3.80 s. Median update-gap p95
+fell from 92 ms to 80.5 ms. Single-token graph replays per session fell from
+470 to 404. Peak CUDA allocation fell by 16.3 MiB, peak reservation fell
+by 52 MiB, and peak whole-GPU memory sampled every 150 ms fell by 48 MiB.
+Transcripts, CER, and stable translations matched. Each run aligned all 24
+segments. One candidate run had three segment timestamps differ by 80 ms.
+With a 20 ms client send delay, two runs per version had median elapsed
+times of 3.88 s and 3.75 s and median update-gap p95 values of 73.5 ms
+and 76.5 ms. Four Chinese and Japanese live excerpts, 72 offline excerpts,
+and one 60-second offline fallback matched the baseline text exactly.
+
+### Short text prefill coverage and audio convolution layout
+
+The SM120 realtime worker stores the audio convolution weights in
+channels-last layout. Text prefill warms every exact length from the
+unexpanded startup prompt to the next power of two above the largest
+initial verification shape. The default profile captures lengths 19–64
+using the existing audio staging buffers and graph pool. On the 60-second
+service input, text graph hits rose from 65 to 88 out of 112 prefills.
+
+On an SM120 test GPU, median WebSocket elapsed time across six zero-send-delay
+runs per version fell from 3.80 to 3.36 s. Median update-gap p95 fell from
+84 to 65 ms. With 20 ms between sends, four runs per version measured
+3.76 to 3.34 s elapsed and 72 to 57 ms update-gap p95. Median first-update
+wall time in this paced sample was 82 and 141 ms, with ranges of 73–203
+and 76–208 ms. Median p95 stable translation lag was 61 and 72.5 ms
+in the paced runs and 61 ms in both fast-feed runs.
+
+The sampled whole-GPU peak fell from 14,580 to 14,564 MiB, and peak
+CUDA reservation fell by 66 MiB. ASR startup prewarm took about one
+second longer. The wider 20–79 capture experiment used 2 MiB more
+whole-GPU memory than the baseline. Capturing the audio convolution
+together with the short encoder graph after the layout change gave
+mixed service timings.
+
+All 20 WebSocket runs produced the same transcript and stable translations,
+with 7.91% punctuation-stripped CER against SRT and all 24 segments
+aligned in each session. Two optimized runs differed in a total of four
+timestamp endpoints by 80 ms. Eight live Chinese and Japanese cases,
+including automatic language detection and partial final chunks, matched
+at every update. The 72 offline excerpts and the 60-second fallback also
+matched exactly. All eight official-golden CER values matched, including
+the baseline's 100% CER on the first 15-second case.
+
 ## Workflow
 
 1. Profile the real path with `tools/profile_transcribe.py`,
@@ -887,6 +1167,12 @@ Do not reopen without new evidence:
 - Audio-feature block caching/reuse under the older sliding live window; hit rate was
   low, assembled features drifted from full recompute, and audio-tower-only
   speedup was only `~1.06x`
+- Speculative verification during the final partial chunk changed a segment's
+  transcript and stable translation in the 60-second service check. The
+  initial-chunk experiment preserved both.
+- Capturing the convolution front end together with short text prefill
+  increased peak CUDA reservation by 26 MiB and the sampled whole-GPU peak
+  by 22 MiB in the service check before warmup stream reuse.
 - `torch.compile`, HF `StaticCache`, auto `max_new_tokens`
 - FlashInfer/Triton `silu_and_mul`, `fused_add_rmsnorm`, RMSNorm replacement
 - naive W8A16 prefill GEMM, FP8 KV/cache, FP8 or fused `lm_head`
@@ -947,4 +1233,6 @@ Do not reopen without new evidence:
   Proven **byte-exact** (sha256-identical transcripts), but only **~2.7% median**
   (best ~4.9%), **below the 3% keep bar**. The profiler's per-section
   `cuda.synchronize()` inflated the eager-warmup estimate (22ms) that made it look
-  like ~1.3x; un-profiled the warmup overlaps and is cheap. Reverted.
+  like ~1.3x; un-profiled the warmup overlaps and is cheap. The standalone
+  experiment was reverted. The current combined CUDA decode changes include the
+  first replay for FlashInfer.

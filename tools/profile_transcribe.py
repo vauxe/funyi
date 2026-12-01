@@ -114,6 +114,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--flashinfer", action="store_true")
     parser.add_argument("--fused-rmsnorm", action="store_true")
     parser.add_argument("--fused-linears", action="store_true")
+    parser.add_argument(
+        "--packed-vocabulary",
+        action="store_true",
+        help="Use lossless BF16 vocabulary packing for SM120 offline profiling.",
+    )
     parser.add_argument("--quantized-linears", action="store_true")
     return parser.parse_args()
 
@@ -175,6 +180,8 @@ def main() -> None:
         init_kwargs["fused_rmsnorm"] = True
     if args.fused_linears:
         init_kwargs["fused_linears"] = True
+    if args.packed_vocabulary:
+        init_kwargs["packed_vocabulary"] = True
     if args.quantized_linears:
         init_kwargs["quantized_linears"] = True
 
@@ -371,6 +378,7 @@ def main() -> None:
                 "flashinfer": bool(args.flashinfer),
                 "fused_rmsnorm": bool(args.fused_rmsnorm),
                 "fused_linears": bool(args.fused_linears),
+                "packed_vocabulary": bool(args.packed_vocabulary),
                 "quantized_linears": bool(args.quantized_linears),
                 "stages": rows,
             },

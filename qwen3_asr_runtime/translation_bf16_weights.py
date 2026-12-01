@@ -10,6 +10,8 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
+from .bf16_packing import restore_bf16_pair as _restore_bf16_pair
+
 _LOGGER = logging.getLogger(__name__)
 _VOCAB_TILE_ROWS = 8
 _OUTPUT_TILE_ROWS = 8
@@ -94,19 +96,6 @@ def _expand(mantissa, exponent, base):
         ((mantissa & 128) << 24) | ((mantissa & 127) << 16) | ((exponent + base) << 23)
     )
     return bits.to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _restore_bf16_pair(mantissa, exponent, base):
-    mantissa_lanes = (mantissa & 255) | ((mantissa & 0xFF00) << 8)
-    exponent_lanes = ((exponent & 15) | ((exponent & 240) << 12)) + base.to(
-        tl.uint32
-    ) * 0x10001
-    return (
-        (mantissa_lanes & 0x007F007F)
-        | ((mantissa_lanes & 0x00800080) << 8)
-        | (exponent_lanes << 7)
-    )
 
 
 @triton.jit

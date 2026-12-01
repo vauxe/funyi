@@ -17,7 +17,7 @@ from typing import Any, Callable, List, Sequence
 import torch
 from transformers.cache_utils import DynamicCache, StaticCache
 
-from .cuda_serialization import CUDA_GRAPH_CAPTURE_LOCK
+from .cuda_serialization import CUDA_GRAPH_CAPTURE_LOCK, cuda_graph_warmup_stream
 
 
 @dataclass
@@ -72,6 +72,27 @@ class CudaGraphCaptureRequired(RuntimeError):
     """Raised when a frozen CUDA graph decoder would need a larger capture."""
 
 
+class _StaticPrefillCache(DynamicCache):
+    """Write the warmed decode cache while prefill attends to the original K/V."""
+
+    def __init__(self, cache: StaticCache, copy_layer: Callable) -> None:
+        super().__init__()
+        self.cache = cache
+        self.copy_layer = copy_layer
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        layer = self.cache.layers[layer_idx]
+        self.copy_layer(
+            key_states,
+            value_states,
+            layer.keys,
+            layer.values,
+            key_states.size(2),
+            clear_unused=False,
+        )
+        return key_states, value_states
+
+
 class CudaGraphDecoder:
     """
     Reusable decode runtime. One instance per thinker; it re-allocates buffers
@@ -93,10 +114,28 @@ class CudaGraphDecoder:
         self._graph: torch.cuda.CUDAGraph | None = None
         self._graph_max_len: int = 0
         self._buffers: DecodeBuffers | None = None
-        self._logits_buf: torch.Tensor | None = None
         self._static_cache: StaticCache | None = None
         self._profile_callback: ProfileCallback | None = None
         self._runtime_capture_enabled = True
+        self._copy_kv_layer = None
+        self._fused_decode = None
+        if (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device) == (12, 0)
+            and all(
+                parameter.device == self.device for parameter in thinker.parameters()
+            )
+        ):
+            from .quant_linears import triton
+
+            if triton is not None:
+                from .cuda_kv_cache import copy_kv_layer
+
+                self._copy_kv_layer = copy_kv_layer
+                if self.dtype == torch.bfloat16:
+                    from .cuda_text_decode import FusedCudaTextDecoder
+
+                    self._fused_decode = FusedCudaTextDecoder.for_model(thinker)
 
     def set_profile_callback(self, callback: ProfileCallback | None) -> None:
         """Install an optional timing callback used only by profiling tools."""
@@ -114,7 +153,6 @@ class CudaGraphDecoder:
             return
         self.reset_graph()
         self._buffers = None
-        self._logits_buf = None
         self._static_cache = None
 
     def freeze_runtime_capture(self) -> None:
@@ -146,17 +184,14 @@ class CudaGraphDecoder:
 
         eos_set = set(_resolve_eos_token_ids(self.thinker, eos_token_id))
 
-        batch = 1
         prompt_len = int(input_ids.shape[1])
         max_len = prompt_len + int(max_new_tokens)
+        prefill_cache = self._make_prefill_cache(max_len)
 
         # Reset rope_deltas so prefill recomputes it.
         self.thinker.rope_deltas = None
 
         # --- Prefill (variable-length forward through the HF path) ---
-        # Use DynamicCache for prefill so attention memory scales with prompt_len
-        # only, not max_cache_len. We transfer to StaticCache before decode.
-        prefill_cache = DynamicCache()
         cache_position = torch.arange(prompt_len, device=self.device)
 
         prefill_out = self.thinker(
@@ -170,10 +205,9 @@ class CudaGraphDecoder:
             use_cache=True,
             return_dict=True,
         )
-        static_cache = self._ensure_static_cache(max_len=max_len, batch=batch)
-        self._copy_dynamic_to_static(prefill_cache, static_cache, prompt_len)
-        del prefill_cache
-        next_token_id = int(prefill_out.logits[:, -1, :].argmax(dim=-1).item())
+        next_token = prefill_out.logits[:, -1, :].argmax(dim=-1)
+        del prefill_out
+        next_token_id = int(next_token.item())
         generated: List[int] = []
         if next_token_id in eos_set:
             return self._build_output(input_ids, generated)
@@ -187,6 +221,8 @@ class CudaGraphDecoder:
                 "thinker.rope_deltas missing after prefill; cannot run decode loop."
             )
 
+        static_cache, buffers = self._finish_prefill(prefill_cache, max_len, prompt_len)
+        del prefill_cache
         return self._decode_after_prefill(
             input_ids=input_ids,
             prompt_attention_mask=attention_mask,
@@ -194,8 +230,8 @@ class CudaGraphDecoder:
             next_input_id=next_token_id,
             generated=generated,
             static_cache=static_cache,
+            buffers=buffers,
             rope_deltas=rope_deltas,
-            max_len=max_len,
             eos_set=eos_set,
             max_new_tokens=max_new_tokens,
         )
@@ -215,12 +251,9 @@ class CudaGraphDecoder:
     ) -> torch.Tensor:
         """Graph-aware counterpart of ``generate()`` with speculative draft.
 
-        Verifier prefill runs once over ``prompt + draft`` with a DynamicCache;
-        accepted draft tokens cost only the extra prefill positions. The cache
-        is cropped to ``prompt_len + accepted`` and copied into the StaticCache,
-        then the tail decode loop runs against the captured CUDA graph just as
-        in the plain ``generate()`` path. See ``spec_decode.py`` for the
-        non-graph variant and the bf16-non-determinism caveat.
+        Verifier prefill runs once over ``prompt + draft``. The verified prefix
+        is carried into the tail decode loop against the static CUDA graph cache.
+        See ``spec_decode.py`` for the non-graph variant and the BF16 caveat.
         """
         if input_ids.dim() != 2 or input_ids.shape[0] != 1:
             raise ValueError("CudaGraphDecoder currently supports batch size 1.")
@@ -241,6 +274,7 @@ class CudaGraphDecoder:
 
         K = len(draft)
         max_len = prompt_len + max_new_tokens
+        prefill_cache = self._make_prefill_cache(max_len)
 
         self.thinker.rope_deltas = None
 
@@ -255,7 +289,6 @@ class CudaGraphDecoder:
         )
         ext_len = prompt_len + K
 
-        prefill_cache = DynamicCache()
         cache_position = torch.arange(ext_len, device=self.device)
         prefill_out = self.thinker(
             input_ids=ext_input_ids,
@@ -268,8 +301,8 @@ class CudaGraphDecoder:
             use_cache=True,
             return_dict=True,
         )
-        verify_logits = prefill_out.logits[0, :, :]  # [K+1, V]
-        preds = verify_logits.argmax(dim=-1).tolist()  # [K+1]
+        preds = prefill_out.logits[0].argmax(dim=-1).tolist()
+        del prefill_out
 
         accepted = 0
         for j in range(K):
@@ -299,10 +332,9 @@ class CudaGraphDecoder:
             )
 
         effective_len = prompt_len + accepted
-        prefill_cache.crop(effective_len)
-
-        static_cache = self._ensure_static_cache(max_len=max_len, batch=1)
-        self._copy_dynamic_to_static(prefill_cache, static_cache, effective_len)
+        static_cache, buffers = self._finish_prefill(
+            prefill_cache, max_len, effective_len
+        )
         del prefill_cache
 
         return self._decode_after_prefill(
@@ -312,8 +344,8 @@ class CudaGraphDecoder:
             next_input_id=next_id,
             generated=generated,
             static_cache=static_cache,
+            buffers=buffers,
             rope_deltas=rope_deltas,
-            max_len=max_len,
             eos_set=eos_set,
             max_new_tokens=max_new_tokens,
         )
@@ -327,8 +359,8 @@ class CudaGraphDecoder:
         next_input_id: int,
         generated: List[int],
         static_cache: StaticCache,
+        buffers: DecodeBuffers,
         rope_deltas: torch.Tensor,
-        max_len: int,
         eos_set: set,
         max_new_tokens: int,
     ) -> torch.Tensor:
@@ -339,80 +371,71 @@ class CudaGraphDecoder:
         for the spec path). ``next_input_id`` is fed at slot ``prefix_len``.
         ``generated`` must already include ``next_input_id`` as its last entry.
         """
-        batch = 1
         prompt_len = int(prompt_attention_mask.shape[1])
-        buffers = self._ensure_decode_buffers(
-            max_len=max_len, batch=batch, ref_ids=input_ids
-        )
         graph_len = int(buffers.attention_mask.shape[1])
+        uses_mask = self._fused_decode is None or any(static_cache.is_sliding)
         buffers.attention_mask[:, :prompt_len] = prompt_attention_mask
-        buffers.attention_mask[:, prompt_len:].zero_()
-        # Mark accepted-draft positions (if any) as valid cache slots.
-        if prefix_len > prompt_len:
-            buffers.attention_mask[0, prompt_len:prefix_len] = 1
+        if uses_mask:
+            buffers.attention_mask[:, prompt_len:].zero_()
+            if prefix_len > prompt_len:
+                buffers.attention_mask[:, prompt_len:prefix_len] = 1
+        else:
+            # The device position limits visibility. Generated positions are unpadded.
+            buffers.attention_mask[:, prompt_len:].fill_(1)
 
-        current_len = prefix_len
+        current_len = prefix_len + 1
         buffers.input_ids[0, 0] = int(next_input_id)
-        current_len += 1
-        buffers.attention_mask[0, current_len - 1] = 1
+        if uses_mask:
+            buffers.attention_mask[0, current_len - 1] = 1
         buffers.cache_position[0] = current_len - 1
         self._update_position_ids(buffers, rope_deltas)
 
-        warmup_logits = self._decode_forward(
-            buffers,
-            static_cache,
-            attention_mask_slice=buffers.attention_mask[:, :current_len],
+        graph_ready = self._graph is not None and self._graph_max_len == graph_len
+        first_step_replayed = (
+            graph_ready and self.text_config._attn_implementation == "flashinfer"
         )
-        if self._logits_buf is None:
-            self._logits_buf = torch.empty_like(warmup_logits)
-        next_token_t = warmup_logits[:, -1, :].argmax(dim=-1).view(1, 1)
-        buffers.input_ids.copy_(next_token_t)
+        if first_step_replayed:
+            self._replay_graph()
+        else:
+            warmup_logits = self._decode_forward(
+                buffers,
+                static_cache,
+                attention_mask_slice=buffers.attention_mask[:, :current_len],
+            )
+            torch.argmax(
+                warmup_logits[:, -1, :], dim=-1, keepdim=True, out=buffers.input_ids
+            )
+            del warmup_logits
 
-        first_id = int(next_token_t.item())
+        first_id = int(buffers.input_ids.item())
         if first_id in eos_set:
             return self._build_output(input_ids, generated)
         generated.append(first_id)
         if len(generated) >= max_new_tokens:
             return self._build_output(input_ids, generated)
 
-        if self._graph is None or self._graph_max_len != graph_len:
-            if not self._runtime_capture_enabled:
-                raise CudaGraphCaptureRequired(
-                    f"frozen CUDA graph is not available for graph_len={graph_len}; "
-                    f"captured graph_len={self._graph_max_len}"
-                )
+        if not first_step_replayed:
+            if uses_mask:
+                buffers.attention_mask[0, current_len] = 1
+            buffers.cache_position[0] = current_len
+            self._update_position_ids(buffers, rope_deltas)
+
+        if not graph_ready:
             if self._profile_callback is None:
                 self._capture_graph(
                     buffers=buffers,
                     static_cache=static_cache,
-                    next_tok_t=next_token_t,
-                    current_len=current_len,
-                    rope_deltas=rope_deltas,
                 )
             else:
                 with self._profile_section("cuda_graph.capture_total"):
                     self._capture_graph(
                         buffers=buffers,
                         static_cache=static_cache,
-                        next_tok_t=next_token_t,
-                        current_len=current_len,
-                        rope_deltas=rope_deltas,
                     )
 
         while len(generated) < max_new_tokens:
-            current_len += 1
-            buffers.attention_mask[0, current_len - 1] = 1
-            buffers.cache_position[0] = current_len - 1
-            self._update_position_ids(buffers, rope_deltas)
-            assert self._graph is not None
-            if self._profile_callback is None:
-                self._graph.replay()
-            else:
-                with self._profile_section("cuda_graph.replay"):
-                    self._graph.replay()
-            next_token_t = self._logits_buf[:, -1, :].argmax(dim=-1).view(1, 1)
-            buffers.input_ids.copy_(next_token_t)
-            tok_id = int(next_token_t.item())
+            self._replay_graph()
+            tok_id = int(buffers.input_ids.item())
             if tok_id in eos_set:
                 break
             generated.append(tok_id)
@@ -420,6 +443,46 @@ class CudaGraphDecoder:
         return self._build_output(input_ids, generated)
 
     # ---------- internals ----------
+
+    def _replay_graph(self) -> None:
+        assert self._graph is not None
+        if self._profile_callback is None:
+            self._graph.replay()
+        else:
+            with self._profile_section("cuda_graph.replay"):
+                self._graph.replay()
+
+    def _make_prefill_cache(self, max_len: int) -> DynamicCache:
+        if not self._runtime_capture_enabled:
+            _, buffers = self._ensure_decode_state(max_len)
+            graph_len = buffers.attention_mask.shape[1]
+            if self._graph is None or self._graph_max_len != graph_len:
+                raise CudaGraphCaptureRequired(
+                    f"frozen CUDA graph is not available for graph_len={graph_len}; "
+                    f"captured graph_len={self._graph_max_len}"
+                )
+
+        cache = self._static_cache
+        if (
+            self._fused_decode is not None
+            and self._graph is not None
+            and cache is not None
+            and cache.max_cache_len >= max_len
+            and not any(cache.is_sliding)
+        ):
+            return _StaticPrefillCache(cache, self._copy_kv_layer)
+        return DynamicCache()
+
+    def _finish_prefill(
+        self, prefill: DynamicCache, max_len: int, prefix_len: int
+    ) -> tuple[StaticCache, DecodeBuffers]:
+        if isinstance(prefill, _StaticPrefillCache):
+            # Decode overwrites the next slot and excludes all later slots.
+            assert self._buffers is not None
+            return prefill.cache, self._buffers
+        cache, buffers = self._ensure_decode_state(max_len)
+        self._copy_dynamic_to_static(prefill, cache, prefix_len)
+        return cache, buffers
 
     def _copy_dynamic_to_static(
         self, dyn: DynamicCache, static: StaticCache, prompt_len: int
@@ -437,10 +500,23 @@ class CudaGraphDecoder:
             dyn_layer = dyn.layers[layer_idx]
             k, v = dyn_layer.keys, dyn_layer.values
             static_layer = static.layers[layer_idx]
+            copy_kv = None if static_layer.is_sliding else self._copy_kv_layer
             if not static_layer.is_initialized:
                 static_layer.lazy_initialization(k)
-            static_layer.keys[:, :, :prompt_len, :].copy_(k[:, :, :prompt_len, :])
-            static_layer.values[:, :, :prompt_len, :].copy_(v[:, :, :prompt_len, :])
+            elif copy_kv is None:
+                static_layer.reset()
+            if copy_kv is None:
+                static_layer.keys[:, :, :prompt_len, :].copy_(k[:, :, :prompt_len, :])
+                static_layer.values[:, :, :prompt_len, :].copy_(v[:, :, :prompt_len, :])
+            else:
+                copy_kv(
+                    k,
+                    v,
+                    static_layer.keys,
+                    static_layer.values,
+                    prompt_len,
+                    clear_unused=self._fused_decode is None,
+                )
 
     def _profile_sync(self) -> None:
         if self._profile_callback is None or not torch.cuda.is_available():
@@ -468,66 +544,39 @@ class CudaGraphDecoder:
         self._profile_sync()
         callback(name, time.perf_counter() - start)
 
-    def _ensure_static_cache(self, *, max_len: int, batch: int) -> StaticCache:
+    def _ensure_decode_state(self, max_len: int) -> tuple[StaticCache, DecodeBuffers]:
         max_len = self._reserve_len(max_len)
         cache = self._static_cache
-        if (
-            cache is None
-            or cache.max_cache_len < max_len
-            or cache.max_batch_size < batch
-        ):
-            if not self._runtime_capture_enabled:
-                cached_len = 0 if cache is None else int(cache.max_cache_len)
-                raise CudaGraphCaptureRequired(
-                    f"frozen CUDA graph cache is too small: requested max_len={max_len}, "
-                    f"cached max_len={cached_len}"
-                )
-            # Release the graph private pool before allocating a larger cache.
-            self.reset_graph()
-            self._static_cache = StaticCache(
-                config=self.text_config,
-                max_batch_size=batch,
-                max_cache_len=max_len,
-                device=self.device,
-                dtype=self.dtype,
-            )
-            return self._static_cache
-        cache.reset()
-        return cache
-
-    def _ensure_decode_buffers(
-        self, *, max_len: int, batch: int, ref_ids: torch.Tensor
-    ) -> DecodeBuffers:
-        max_len = self._reserve_len(max_len)
         buffers = self._buffers
+        cache_len = cache.max_cache_len if cache is not None else 0
+        buffer_len = buffers.attention_mask.shape[1] if buffers is not None else 0
         if (
-            buffers is None
-            or buffers.attention_mask.shape[0] < batch
-            or buffers.attention_mask.shape[1] < max_len
+            cache is not None
+            and buffers is not None
+            and cache_len == buffer_len
+            and cache_len >= max_len
         ):
-            if not self._runtime_capture_enabled:
-                cached_len = (
-                    0 if buffers is None else int(buffers.attention_mask.shape[1])
-                )
-                raise CudaGraphCaptureRequired(
-                    f"frozen CUDA graph buffers are too small: requested max_len={max_len}, "
-                    f"cached max_len={cached_len}"
-                )
-            self.reset_graph()
-            self._buffers = DecodeBuffers(
-                input_ids=torch.zeros(
-                    batch, 1, dtype=ref_ids.dtype, device=self.device
-                ),
-                attention_mask=torch.zeros(
-                    batch, max_len, dtype=torch.long, device=self.device
-                ),
-                cache_position=torch.zeros(1, dtype=torch.long, device=self.device),
-                position_ids=torch.zeros(
-                    3, batch, 1, dtype=torch.long, device=self.device
-                ),
+            return cache, buffers
+        if not self._runtime_capture_enabled:
+            raise CudaGraphCaptureRequired(
+                f"frozen CUDA graph cannot serve requested max_len={max_len}; "
+                f"cache capacity={cache_len}, buffer capacity={buffer_len}"
             )
-            return self._buffers
-        return buffers
+
+        # The attention mask spans the same slots as the KV cache. A graph captures both.
+        capacity = max(max_len, cache_len, buffer_len)
+        self.reset_graph()
+        cache = StaticCache(config=self.text_config, max_cache_len=capacity)
+        buffers = DecodeBuffers(
+            input_ids=torch.zeros(1, 1, dtype=torch.long, device=self.device),
+            attention_mask=torch.zeros(
+                1, capacity, dtype=torch.long, device=self.device
+            ),
+            cache_position=torch.zeros(1, dtype=torch.long, device=self.device),
+            position_ids=torch.zeros(3, 1, 1, dtype=torch.long, device=self.device),
+        )
+        self._static_cache, self._buffers = cache, buffers
+        return cache, buffers
 
     def _reserve_len(self, max_len: int) -> int:
         bucket = self.graph_len_bucket
@@ -553,6 +602,11 @@ class CudaGraphDecoder:
         *,
         attention_mask_slice: torch.Tensor,
     ) -> torch.Tensor:
+        if self._fused_decode is not None and not any(static_cache.is_sliding):
+            return self._fused_decode(buffers, static_cache)
+        if self.text_config._attn_implementation == "flashinfer":
+            # An explicit 4D mask passes through Transformers' mask dispatch.
+            attention_mask_slice = buffers.attention_mask[:, None, None, :].bool()
         # Call thinker (not thinker.model) so audio-merge / rope branches run
         # exactly as they would during HF generate. Passing position_ids ourselves
         # also avoids the ``cache_position[0] == 0`` host-side guard in
@@ -573,36 +627,29 @@ class CudaGraphDecoder:
         *,
         buffers: DecodeBuffers,
         static_cache: StaticCache,
-        next_tok_t: torch.Tensor,
-        current_len: int,
-        rope_deltas: torch.Tensor,
     ) -> None:
         with CUDA_GRAPH_CAPTURE_LOCK:
-            # Graph capture locks in buffers.attention_mask's full max_len shape.
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
-                buffers.input_ids.copy_(next_tok_t.view(1, 1))
-                buffers.cache_position[0] = current_len
-                buffers.attention_mask[0, current_len] = 1
-                self._update_position_ids(buffers, rope_deltas)
-                logits = self._decode_forward(
-                    buffers,
-                    static_cache,
-                    attention_mask_slice=buffers.attention_mask,
+            with cuda_graph_warmup_stream(self.device):
+                self._decode_forward(
+                    buffers, static_cache, attention_mask_slice=buffers.attention_mask
                 )
-                self._logits_buf.copy_(logits)
-            torch.cuda.current_stream().wait_stream(side)
 
             self.reset_graph()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 logits = self._decode_forward(
-                    buffers,
-                    static_cache,
-                    attention_mask_slice=buffers.attention_mask,
+                    buffers, static_cache, attention_mask_slice=buffers.attention_mask
                 )
-                self._logits_buf.copy_(logits)
+                torch.argmax(
+                    logits[:, -1, :], dim=-1, keepdim=True, out=buffers.input_ids
+                )
+                if self._fused_decode is not None and not any(static_cache.is_sliding):
+                    self._fused_decode.advance(buffers)
+                else:
+                    buffers.cache_position.add_(1)
+                    buffers.position_ids.add_(1)
+                    buffers.attention_mask.index_fill_(1, buffers.cache_position, 1)
+                del logits
             self._graph = graph
             self._graph_max_len = int(buffers.attention_mask.shape[1])
 

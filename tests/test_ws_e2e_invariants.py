@@ -4,6 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from tools.ws_e2e_leak_check import (
     _compute_timestamp_quality,
     _detect_repetition_loop,
@@ -11,10 +13,64 @@ from tools.ws_e2e_leak_check import (
     _final_document_contract_coverage,
     _final_document_translation_coverage_issues,
     _final_event_contract_issues,
+    _gpu_limit_issue,
+    _read_gpu,
     _record_event_contract,
     _repetition_validation_issues,
     _summarize_event_timings,
 )
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("14564, 32607, 24, 43.5\n", (14564, 32607, 24, 43.5)),
+        ("14564, 32607, [N/A], [N/A]\n", (14564, 32607, None, None)),
+        ("[N/A], 32607, 24, 43.5\n", (None, 32607, 24, 43.5)),
+        ("", (None, None, None, None)),
+    ],
+)
+def test_gpu_sampler_preserves_independently_available_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    output: str,
+    expected: tuple[int | None, int | None, int | None, float | None],
+) -> None:
+    monkeypatch.setattr("subprocess.check_output", lambda *args, **kwargs: output)
+
+    assert _read_gpu() == expected
+
+
+def test_gpu_limit_samples_require_the_metric_requested() -> None:
+    memory_limit = dict(max_gpu_used_mb=14500, max_gpu_temp_c=None)
+
+    assert _gpu_limit_issue(gpu_used_mb=None, gpu_temp_c=43.5, **memory_limit) is None
+    assert (
+        _gpu_limit_issue(
+            gpu_used_mb=None, gpu_temp_c=43.5, require_readings=True, **memory_limit
+        )
+        == "whole-gpu memory unavailable for configured limit"
+    )
+    assert (
+        _gpu_limit_issue(
+            gpu_used_mb=14564, gpu_temp_c=None, require_readings=True, **memory_limit
+        )
+        == "whole-gpu memory exceeded: 14564MB > 14500MB"
+    )
+    assert (
+        _gpu_limit_issue(
+            gpu_used_mb=14500, gpu_temp_c=None, require_readings=True, **memory_limit
+        )
+        is None
+    )
+
+
+def test_default_gpu_guards_check_available_metrics() -> None:
+    defaults = dict(max_gpu_used_mb=None, max_gpu_temp_c=None, require_readings=True)
+    assert _gpu_limit_issue(gpu_used_mb=None, gpu_temp_c=None, **defaults) is None
+    assert (
+        _gpu_limit_issue(gpu_used_mb=None, gpu_temp_c=86.5, **defaults)
+        == "gpu temperature exceeded: 86.5C > 86C"
+    )
 
 
 def source_segment(index: int, text: str, **extra: object) -> dict[str, object]:

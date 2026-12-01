@@ -1,11 +1,11 @@
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
 from qwen3_asr_runtime.backends.transformers import TransformersASRBackend
-from qwen3_asr_runtime.decode_runtime import CudaGraphCaptureRequired
+from qwen3_asr_runtime.decode_runtime import CudaGraphCaptureRequired, CudaGraphDecoder
 from qwen3_asr_runtime.hf_qwen3_asr.modeling_qwen3_asr import (
     Qwen3ASRForConditionalGeneration,
 )
@@ -237,6 +237,139 @@ class TestTransformersBackendAudioCudaGraph:
 
 
 class TestTransformersBackendGeneration:
+    @pytest.mark.parametrize("draft_ids", [None, [1]])
+    @pytest.mark.parametrize(
+        ("cache_len", "buffer_len", "captured_len", "message"),
+        [
+            (64, 128, 128, "cannot serve requested max_len=128"),
+            (128, 64, 64, "cannot serve requested max_len=128"),
+            (192, 128, 128, "cannot serve requested max_len=128"),
+            (128, 128, 64, "graph is not available"),
+        ],
+    )
+    def test_frozen_decoder_checks_capacity_before_prefill(
+        self,
+        draft_ids: list[int] | None,
+        cache_len: int,
+        buffer_len: int,
+        captured_len: int,
+        message: str,
+    ) -> None:
+        thinker = Mock(
+            config=SimpleNamespace(
+                text_config=SimpleNamespace(
+                    num_hidden_layers=1, num_key_value_heads=1, head_dim=8
+                )
+            )
+        )
+        parameter = torch.zeros(1)
+        thinker.parameters.side_effect = lambda: iter((parameter,))
+        decoder = CudaGraphDecoder(thinker, graph_len_bucket=64)
+        decoder.device = torch.device("cuda")
+        decoder._static_cache = SimpleNamespace(
+            max_cache_len=cache_len, max_batch_size=1
+        )
+        decoder._buffers = SimpleNamespace(attention_mask=torch.empty(1, buffer_len))
+        decoder._graph = object()
+        decoder._graph_max_len = captured_len
+        decoder.freeze_runtime_capture()
+
+        input_ids = torch.ones(1, 64, dtype=torch.long)
+        kwargs = dict(
+            input_ids=input_ids,
+            input_features=None,
+            attention_mask=torch.ones_like(input_ids),
+            feature_attention_mask=None,
+            max_new_tokens=2,
+            eos_token_id=3,
+        )
+        generate = decoder.generate
+        if draft_ids is not None:
+            kwargs["draft_ids"] = draft_ids
+            generate = decoder.generate_with_draft
+        with pytest.raises(CudaGraphCaptureRequired, match=message):
+            generate(**kwargs)
+        thinker.assert_not_called()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_cuda_graph_keeps_capacity_in_sync_after_early_returns(self) -> None:
+        from qwen3_asr_runtime.flashinfer_attention import register_flashinfer
+        from qwen3_asr_runtime.hf_qwen3_asr.configuration_qwen3_asr import (
+            Qwen3ASRAudioEncoderConfig,
+            Qwen3ASRTextConfig,
+            Qwen3ASRThinkerConfig,
+        )
+        from qwen3_asr_runtime.hf_qwen3_asr.modeling_qwen3_asr import (
+            Qwen3ASRThinkerForConditionalGeneration,
+        )
+
+        if not register_flashinfer():
+            pytest.skip("requires FlashInfer dispatch")
+        config = Qwen3ASRThinkerConfig(
+            audio_config=Qwen3ASRAudioEncoderConfig(
+                num_mel_bins=8,
+                d_model=32,
+                encoder_layers=1,
+                encoder_attention_heads=4,
+                encoder_ffn_dim=64,
+                downsample_hidden_size=4,
+                output_dim=32,
+                max_source_positions=32,
+            ),
+            text_config=Qwen3ASRTextConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                rope_scaling={"rope_type": "default"},
+            ),
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(150)
+            thinker = Qwen3ASRThinkerForConditionalGeneration(config).eval().cuda()
+        thinker.model.config._attn_implementation = "flashinfer"
+        decoder = CudaGraphDecoder(thinker, graph_len_bucket=16)
+
+        def generate(prompt_len: int, budget: int, eos: int = -1) -> torch.Tensor:
+            input_ids = torch.ones(1, prompt_len, dtype=torch.long, device="cuda")
+            return decoder.generate(
+                input_ids=input_ids,
+                input_features=None,
+                attention_mask=torch.ones_like(input_ids),
+                feature_attention_mask=None,
+                max_new_tokens=budget,
+                eos_token_id=eos,
+            )
+
+        first = generate(8, 4)
+        original_graph = decoder._graph
+        original_cache = decoder._static_cache
+        original_buffers = decoder._buffers
+        assert original_graph is not None
+
+        long_first = generate(24, 1)
+        assert long_first.shape[1] == 25
+        assert decoder._static_cache is original_cache
+        assert decoder._buffers is original_buffers
+        assert decoder._graph is original_graph
+
+        stopped = generate(24, 4, eos=int(long_first[0, -1].item()))
+        assert stopped.shape[1] == 24
+        assert decoder._static_cache is original_cache
+        assert decoder._buffers is original_buffers
+        assert decoder._graph is original_graph
+        assert torch.equal(generate(8, 4), first)
+
+        assert generate(24, 2).shape[1] == 26
+        assert decoder._graph is None
+        assert decoder._static_cache.max_cache_len == 32
+        assert decoder._buffers.attention_mask.shape[1] == 32
+        assert torch.equal(generate(8, 4), first)
+        assert decoder._graph_max_len == 32
+
     def test_infer_with_prompts_passes_tokenizer_pad_token_to_hf_generate(self) -> None:
         model = _RecordingGenerateModel()
         backend = TransformersASRBackend(

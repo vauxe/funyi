@@ -10,8 +10,6 @@ local decode-shape validation set.
 
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 import torch.nn as nn
 
@@ -47,6 +45,7 @@ def _make_fused_attention_forward(
     num_q_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    prefill_rotary=None,
 ):
     """Build a replacement forward that uses self.qkv_proj instead of q/k/v."""
     config = self_attn.config
@@ -79,14 +78,30 @@ def _make_fused_attention_forward(
         k_view = k.view(*input_shape, num_kv_heads, head_dim)
         v_view = v.view(*input_shape, num_kv_heads, head_dim)
 
-        query_states = self.q_norm(q_view).transpose(1, 2)
-        key_states = self.k_norm(k_view).transpose(1, 2)
+        query_states = self.q_norm(q_view)
+        key_states = self.k_norm(k_view)
         value_states = v_view.transpose(1, 2)
 
         cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(
-            query_states, key_states, cos, sin
-        )
+        if (
+            prefill_rotary is not None
+            and input_shape[0] == 1
+            and input_shape[1] > 1
+            and cos.shape == sin.shape == (1, input_shape[1], head_dim)
+            and query_states.dtype
+            == key_states.dtype
+            == cos.dtype
+            == sin.dtype
+            == torch.bfloat16
+            and all(t.is_contiguous() for t in (query_states, key_states, cos, sin))
+        ):
+            query_states, key_states = prefill_rotary(
+                query_states, key_states, cos, sin
+            )
+        else:
+            query_states, key_states = apply_rotary_pos_emb(
+                query_states.transpose(1, 2), key_states.transpose(1, 2), cos, sin
+            )
 
         if past_key_values is not None:
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
@@ -134,6 +149,22 @@ def patch_model_fused_linears(model) -> dict:
     if thinker is None:
         raise RuntimeError("model has no `thinker` attribute; cannot fuse")
     layers = thinker.model.layers
+    parameter = next(thinker.parameters(), None)
+    prefill_rotary = None
+    if (
+        parameter is not None
+        and parameter.device.type == "cuda"
+        and parameter.dtype == torch.bfloat16
+        and torch.cuda.get_device_capability(parameter.device) == (12, 0)
+        and thinker.model.config._attn_implementation == "flashinfer"
+        and all(p.device == parameter.device for p in thinker.parameters())
+    ):
+        from .quant_linears import triton
+
+        if triton is not None:
+            from .cuda_text_decode import rotate_prefill_queries_and_keys
+
+            prefill_rotary = rotate_prefill_queries_and_keys
     attn_count = 0
     mlp_count = 0
     for layer in layers:
@@ -151,7 +182,15 @@ def patch_model_fused_linears(model) -> dict:
             del attn.k_proj
             del attn.v_proj
             fwd = _make_fused_attention_forward(
-                attn, q_size, kv_size, num_q_heads, num_kv_heads, head_dim
+                attn,
+                q_size,
+                kv_size,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                prefill_rotary
+                if head_dim == 128 and (num_q_heads + num_kv_heads) % 4 == 0
+                else None,
             )
             attn.forward = fwd.__get__(attn, type(attn))
             attn_count += 1
@@ -167,4 +206,17 @@ def patch_model_fused_linears(model) -> dict:
     return {"attn_fused": attn_count, "mlp_fused": mlp_count}
 
 
-__all__ = ["patch_model_fused_linears"]
+def patch_audio_qkv(audio_tower: nn.Module) -> None:
+    for layer in audio_tower.layers:
+        attention = layer.self_attn
+        if hasattr(attention, "qkv_proj"):
+            continue
+        attention.qkv_proj = _fuse_linears(
+            attention.q_proj, attention.k_proj, attention.v_proj
+        )
+        del attention.q_proj
+        del attention.k_proj
+        del attention.v_proj
+
+
+__all__ = ["patch_audio_qkv", "patch_model_fused_linears"]

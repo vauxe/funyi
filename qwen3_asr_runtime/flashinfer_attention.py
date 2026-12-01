@@ -113,12 +113,12 @@ def flashinfer_attention_forward(
 ) -> Tuple[torch.Tensor, None]:
     # Only try flashinfer for the single-request decode path: B=1, Lq=1.
     B, Hq, Lq, D = query.shape
-    Hkv, Lkv = key.shape[1], key.shape[2]
 
     if (
         not _have_flashinfer()
         or B != 1
         or Lq != 1
+        or attention_mask is not None
         or dropout != 0.0
         or query.device.type != "cuda"
     ):
@@ -152,12 +152,7 @@ def flashinfer_attention_forward(
 
     # window_left: not set here (full attention)
     out = flashinfer.single_decode_with_kv_cache(
-        q,
-        k,
-        v,
-        kv_layout="HND",
-        sm_scale=sm_scale,
-        use_tensor_cores=False,
+        q, k, v, kv_layout="HND", sm_scale=sm_scale, use_tensor_cores=False
     )
     # out shape: [qo_len=1-impled? or Hq, D] -> single_decode returns [Hq, D]
     # We need [B, Hq, Lq, D] to match the upstream attention contract.

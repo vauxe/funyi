@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import subprocess
 import sys
 import time
@@ -21,6 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+_DEFAULT_MAX_GPU_USED_MB = 23000
+_DEFAULT_MAX_GPU_TEMP_C = 86
+
 
 @dataclass
 class ResourceSample:
@@ -30,7 +34,7 @@ class ResourceSample:
     gpu_used_mb: int | None
     gpu_total_mb: int | None
     gpu_util_pct: int | None
-    gpu_temp_c: int | None
+    gpu_temp_c: float | None
     transcript_update_count: int
     transcript_final_count: int
 
@@ -1012,7 +1016,7 @@ def _read_rss_mb(pid: int | None) -> float | None:
     return None
 
 
-def _read_gpu() -> tuple[int | None, int | None, int | None, int | None]:
+def _read_gpu() -> tuple[int | None, int | None, int | None, float | None]:
     cmd = [
         "nvidia-smi",
         "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu",
@@ -1022,14 +1026,21 @@ def _read_gpu() -> tuple[int | None, int | None, int | None, int | None]:
         out = subprocess.check_output(cmd, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None, None, None, None
-    line = out.splitlines()[0] if out.splitlines() else ""
-    values = [item.strip() for item in line.split(",")]
-    if len(values) < 4:
-        return None, None, None, None
+    values = (out.partition("\n")[0].split(",") + [""] * 4)[:4]
+    counts: list[int | None] = []
+    for value in values[:3]:
+        try:
+            counts.append(int(value))
+        except ValueError:
+            counts.append(None)
     try:
-        return int(values[0]), int(values[1]), int(values[2]), int(values[3])
+        temperature = float(values[3])
     except ValueError:
-        return None, None, None, None
+        temperature = None
+    if temperature is not None and not math.isfinite(temperature):
+        temperature = None
+    used, total, utilization = counts
+    return used, total, utilization, temperature
 
 
 def _make_sample(
@@ -1099,6 +1110,33 @@ async def _recv_events(
             return
 
 
+def _gpu_limit_issue(
+    *,
+    gpu_used_mb: int | None,
+    gpu_temp_c: float | None,
+    max_gpu_used_mb: int | None,
+    max_gpu_temp_c: int | None,
+    require_readings: bool = False,
+) -> str | None:
+    for label, value, requested_limit, default_limit, unit in (
+        (
+            "whole-gpu memory",
+            gpu_used_mb,
+            max_gpu_used_mb,
+            _DEFAULT_MAX_GPU_USED_MB,
+            "MB",
+        ),
+        ("gpu temperature", gpu_temp_c, max_gpu_temp_c, _DEFAULT_MAX_GPU_TEMP_C, "C"),
+    ):
+        limit = default_limit if requested_limit is None else requested_limit
+        if value is None:
+            if require_readings and requested_limit is not None:
+                return f"{label} unavailable for configured limit"
+        elif value > limit:
+            return f"{label} exceeded: {value:g}{unit} > {limit}{unit}"
+    return None
+
+
 async def _monitor_resources(
     *,
     start_time: float,
@@ -1139,21 +1177,12 @@ async def _monitor_resources(
             abort_reason[0] = (
                 f"rss exceeded: {sample.rss_mb:.1f}MB > {max_rss_mb:.1f}MB"
             )
-        elif (
-            max_gpu_used_mb is not None
-            and sample.gpu_used_mb is not None
-            and sample.gpu_used_mb > max_gpu_used_mb
-        ):
-            abort_reason[0] = (
-                f"whole-gpu memory exceeded: {sample.gpu_used_mb}MB > {max_gpu_used_mb}MB"
-            )
-        elif (
-            max_gpu_temp_c is not None
-            and sample.gpu_temp_c is not None
-            and sample.gpu_temp_c > max_gpu_temp_c
-        ):
-            abort_reason[0] = (
-                f"gpu temperature exceeded: {sample.gpu_temp_c}C > {max_gpu_temp_c}C"
+        else:
+            abort_reason[0] = _gpu_limit_issue(
+                gpu_used_mb=sample.gpu_used_mb,
+                gpu_temp_c=sample.gpu_temp_c,
+                max_gpu_used_mb=max_gpu_used_mb,
+                max_gpu_temp_c=max_gpu_temp_c,
             )
 
         if abort_reason[0] is not None:
@@ -1302,12 +1331,27 @@ async def run_check(args: argparse.Namespace) -> dict[str, Any]:
     gpu_values = [
         sample.gpu_used_mb for sample in samples if sample.gpu_used_mb is not None
     ]
-    max_gpu_used_mb_seen = max(gpu_values, default=0)
+    max_gpu_used_mb_seen = max(gpu_values, default=None)
     max_gpu_delta_from_check_start_mb_seen = (
         None
-        if check_start_gpu_used is None or not gpu_values
+        if check_start_gpu_used is None or max_gpu_used_mb_seen is None
         else max(0, max_gpu_used_mb_seen - check_start_gpu_used)
     )
+    if abort_reason[0] is None:
+        abort_reason[0] = _gpu_limit_issue(
+            gpu_used_mb=max_gpu_used_mb_seen,
+            gpu_temp_c=max(
+                (
+                    sample.gpu_temp_c
+                    for sample in samples
+                    if sample.gpu_temp_c is not None
+                ),
+                default=None,
+            ),
+            max_gpu_used_mb=args.max_gpu_used_mb,
+            max_gpu_temp_c=args.max_gpu_temp_c,
+            require_readings=True,
+        )
     expect_translation = _expects_translation(args)
     translation_issues = _translation_validation_issues(
         ready_event=ready_event,
@@ -1421,10 +1465,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-gpu-used-mb",
         type=int,
-        default=23000,
-        help="Whole-GPU memory.used guard in MiB.",
+        help=(
+            "Require a whole-GPU memory reading and cap it in MiB. "
+            f"The default cap is {_DEFAULT_MAX_GPU_USED_MB} when a reading is available."
+        ),
     )
-    parser.add_argument("--max-gpu-temp-c", type=int, default=86)
+    parser.add_argument(
+        "--max-gpu-temp-c",
+        type=int,
+        help=(
+            "Require a GPU temperature reading and cap it in Celsius. "
+            f"The default cap is {_DEFAULT_MAX_GPU_TEMP_C} when a reading is available."
+        ),
+    )
     parser.add_argument("--max-logged-events", type=int, default=20)
     parser.add_argument("--expect-translation", action="store_true")
     parser.add_argument("--min-translation-stable", type=int, default=0)

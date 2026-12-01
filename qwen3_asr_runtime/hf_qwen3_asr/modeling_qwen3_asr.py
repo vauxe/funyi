@@ -554,51 +554,84 @@ class Qwen3ASRAudioAttention(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
+        window_size: int | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[tuple[torch.Tensor]]]:
-        """Input shape: Batch x Time x Channel"""
+    ) -> torch.Tensor:
 
         seq_length, _ = hidden_states.size()
 
-        query_states = self.q_proj(hidden_states).reshape(
-            seq_length, self.num_heads, -1
+        if hasattr(self, "qkv_proj"):
+            query, key, value = self.qkv_proj(hidden_states).chunk(3, dim=-1)
+        else:
+            query = self.q_proj(hidden_states)
+            key = self.k_proj(hidden_states)
+            value = self.v_proj(hidden_states)
+
+        query_states, key_states, value_states = (
+            projection.reshape(seq_length, self.num_heads, self.head_dim)
+            .transpose(0, 1)
+            .unsqueeze(0)
+            for projection in (query, key, value)
         )
-        key_states = self.k_proj(hidden_states).reshape(seq_length, self.num_heads, -1)
-        value_states = self.v_proj(hidden_states).reshape(
-            seq_length, self.num_heads, -1
+        dropout = self.attention_dropout if self.training else 0.0
+        if window_size is not None:
+            windows, tail = divmod(seq_length, window_size)
+            full_length = windows * window_size
+            qkv = (query_states, key_states, value_states)
+            full = F.scaled_dot_product_attention(
+                *(
+                    states[0, :, :full_length]
+                    .unflatten(1, (windows, window_size))
+                    .transpose(0, 1)
+                    for states in qkv
+                ),
+                dropout_p=dropout,
+                scale=self.scaling,
+            )
+            attn_output = full.transpose(1, 2).reshape(full_length, self.embed_dim)
+            if tail:
+                remainder = F.scaled_dot_product_attention(
+                    *(states[:, :, full_length:] for states in qkv),
+                    dropout_p=dropout,
+                    scale=self.scaling,
+                )
+                attn_output = torch.cat(
+                    (
+                        attn_output,
+                        remainder.transpose(1, 2).reshape(tail, self.embed_dim),
+                    )
+                )
+        else:
+            implementation = self.config._attn_implementation
+            attention_interface = (
+                eager_attention_forward
+                if implementation == "eager"
+                else ALL_ATTENTION_FUNCTIONS[implementation]
+            )
+            if implementation in {"flash_attention_2", "flash_attention_3"}:
+                max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+                kwargs.update(
+                    cu_seq_lens_q=cu_seqlens,
+                    cu_seq_lens_k=cu_seqlens,
+                    max_length_q=max_seqlen,
+                    max_length_k=max_seqlen,
+                )
+
+            attn_output, _ = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask=attention_mask,
+                dropout=dropout,
+                scaling=self.scaling,
+                is_causal=False,
+                **kwargs,
+            )
+
+        return self.out_proj(
+            attn_output.reshape(seq_length, self.embed_dim).contiguous()
         )
-
-        query_states = query_states.transpose(0, 1).unsqueeze(0)
-        key_states = key_states.transpose(0, 1).unsqueeze(0)
-        value_states = value_states.transpose(0, 1).unsqueeze(0)
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-
-        attention_interface: Callable = eager_attention_forward
-        if self.config._attn_implementation != "eager":
-            attention_interface = ALL_ATTENTION_FUNCTIONS[
-                self.config._attn_implementation
-            ]
-
-        attn_output, _ = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask=attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            cu_seq_lens_q=cu_seqlens,  # pass cu seq lens for FA2
-            cu_seq_lens_k=cu_seqlens,
-            max_length_q=max_seqlen,
-            max_length_k=max_seqlen,
-            is_causal=False,
-            **kwargs,
-        )
-
-        attn_output = attn_output.reshape(seq_length, -1).contiguous()
-        attn_output = self.out_proj(attn_output)
-
-        return attn_output
 
 
 class Qwen3ASRAudioEncoderLayer(GradientCheckpointingLayer):
@@ -681,6 +714,10 @@ class SinusoidsPositionEmbedding(nn.Module):
         return self.positional_embedding[:seqlen, :]
 
 
+def _gelu_in_place(value: torch.Tensor) -> torch.Tensor:
+    return torch.ops.aten.gelu.out(value, out=value)
+
+
 @auto_docstring(
     custom_intro="""
     Transformer encoder consisting of *config.encoder_layers* self attention layers. Each layer is a
@@ -753,27 +790,34 @@ class Qwen3ASRAudioEncoder(Qwen3ASRPreTrainedModel):
     def _prepare_attention_mask(
         self, inputs_tensor: torch.Tensor, cu_seqlens: torch.Tensor
     ) -> torch.Tensor:
-        # Flash Attention 2 doesn't need a 4D mask and relies on `cu_seqlens/max_seqlen`
-        # NOTE: the created attention masl only approximates the ragged FA2 attention by
-        # allowing bidirectional attention within `cu_seqlens` blocks, and not attending between
-        # blocks. Though it will not be a 100% match for FA2's `varlen` path
-        if self.config._attn_implementation == "flash_attention_2":
-            return None
-
-        seq_length = inputs_tensor.shape[0]
-        attention_mask = torch.full(
-            [1, 1, seq_length, seq_length],
-            torch.finfo(inputs_tensor.dtype).min,
-            device=inputs_tensor.device,
-            dtype=inputs_tensor.dtype,
+        positions = torch.arange(
+            inputs_tensor.size(0), device=inputs_tensor.device, dtype=cu_seqlens.dtype
         )
-        for i in range(1, len(cu_seqlens)):
-            attention_mask[
-                ...,
-                cu_seqlens[i - 1] : cu_seqlens[i],
-                cu_seqlens[i - 1] : cu_seqlens[i],
-            ] = 0
-        return attention_mask
+        segment_ids = torch.bucketize(positions, cu_seqlens[1:-1], right=True)
+        visible = (segment_ids[:, None] == segment_ids[None, :])[None, None]
+        if self.config._attn_implementation in {"sdpa", "flashinfer"}:
+            return visible
+        return torch.zeros_like(visible, dtype=inputs_tensor.dtype).masked_fill_(
+            ~visible, float("-inf")
+        )
+
+    def _pack_single_audio_features(
+        self,
+        input_features: torch.Tensor,
+        feature_len: int,
+    ) -> torch.Tensor:
+        chunk_width = self.n_window * 2
+        chunk_count = max(1, (feature_len + chunk_width - 1) // chunk_width)
+        max_chunk_len = min(chunk_width, feature_len)
+        mel_bins = input_features.shape[0]
+        frames = input_features[:, :feature_len].transpose(0, 1)
+        allocation_len = chunk_count * max_chunk_len
+        if allocation_len == feature_len:
+            flattened = frames.contiguous()
+        else:
+            flattened = input_features.new_zeros((allocation_len, mel_bins))
+            flattened[:feature_len].copy_(frames)
+        return flattened.view(chunk_count, max_chunk_len, mel_bins).transpose(1, 2)
 
     def _pack_single_audio(
         self,
@@ -781,27 +825,20 @@ class Qwen3ASRAudioEncoder(Qwen3ASRPreTrainedModel):
         feature_lens: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         feature_len = int(feature_lens[0].item())
+        padded_feature = self._pack_single_audio_features(input_features, feature_len)
         chunk_width = self.n_window * 2
-        chunk_count = max(1, (feature_len + chunk_width - 1) // chunk_width)
+        chunk_count = padded_feature.shape[0]
         tail_len = feature_len - (chunk_count - 1) * chunk_width
-        max_chunk_len = chunk_width if chunk_count > 1 else tail_len
-
-        mel_bins = input_features.shape[0]
-        flattened = input_features.new_zeros((chunk_count * max_chunk_len, mel_bins))
-        flattened[:feature_len] = input_features[:, :feature_len].transpose(0, 1)
-        padded_feature = flattened.view(chunk_count, max_chunk_len, mel_bins).transpose(
-            1, 2
+        positions = torch.arange(
+            _get_feat_extract_output_lengths(padded_feature.shape[-1]),
+            device=input_features.device,
         )
 
         chunk_lengths = torch.full(
-            (chunk_count,), chunk_width, dtype=torch.long, device=feature_lens.device
+            (chunk_count,), chunk_width, dtype=torch.long, device=input_features.device
         )
         chunk_lengths[-1] = tail_len
         feature_lens_after_cnn = _get_feat_extract_output_lengths(chunk_lengths)
-        positions = torch.arange(
-            int(feature_lens_after_cnn.max().item()),
-            device=input_features.device,
-        )
         padded_mask_after_cnn = positions.unsqueeze(
             0
         ) < feature_lens_after_cnn.unsqueeze(1)
@@ -844,14 +881,71 @@ class Qwen3ASRAudioEncoder(Qwen3ASRPreTrainedModel):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
+        window_size: int | None = None,
     ) -> torch.Tensor:
+        implementation = self.config._attn_implementation
+        attention_mask = None
+        grouped_window_size = None
+        if cu_seqlens.numel() > 2:
+            if window_size is not None and implementation in {"sdpa", "flashinfer"}:
+                grouped_window_size = window_size
+            elif implementation not in {"flash_attention_2", "flash_attention_3"}:
+                attention_mask = self._prepare_attention_mask(hidden_states, cu_seqlens)
+
         for encoder_layer in self.layers:
-            hidden_states = encoder_layer(hidden_states, cu_seqlens)[0]
+            hidden_states = encoder_layer(
+                hidden_states,
+                cu_seqlens,
+                attention_mask=attention_mask,
+                window_size=grouped_window_size,
+            )[0]
 
         hidden_states = self.ln_post(hidden_states)
         hidden_states = self.proj1(hidden_states)
         hidden_states = self.act(hidden_states)
         return self.proj2(hidden_states)
+
+    def _embed_audio_chunks(self, padded_feature: torch.Tensor) -> torch.Tensor:
+        activate = (
+            _gelu_in_place
+            if padded_feature.is_cuda and torch.is_inference_mode_enabled()
+            else F.gelu
+        )
+        padded_embeds = []
+        # Split to chunk to avoid OOM during convolution.
+        for chunk in padded_feature.unsqueeze(1).split(self.conv_chunksize, dim=0):
+            padded_embed = activate(self.conv2d1(chunk))
+            padded_embed = activate(self.conv2d2(padded_embed))
+            padded_embed = activate(self.conv2d3(padded_embed))
+            padded_embeds.append(padded_embed)
+        padded_embed = (
+            padded_embeds[0] if len(padded_embeds) == 1 else torch.cat(padded_embeds)
+        )
+        b, c, f, t = padded_embed.size()
+        padded_embed = self.conv_out(
+            padded_embed.permute(0, 3, 1, 2).contiguous().view(b, t, c * f)
+        )
+        positions = self.positional_embedding.positional_embedding[:t, :]
+        return padded_embed + positions.unsqueeze(0).to(padded_embed.dtype)
+
+    def _forward_single_audio(
+        self, input_features: torch.Tensor, feature_len: int
+    ) -> torch.Tensor:
+        embeds = self._embed_audio_chunks(
+            self._pack_single_audio_features(input_features, feature_len)
+        )
+        output_len = _get_feat_extract_output_lengths(feature_len)
+        # Padding follows the valid frames in the final chunk.
+        hidden_states = embeds.flatten(0, 1)[:output_len]
+        window = embeds.shape[1] * (self.n_window_infer // (self.n_window * 2))
+        boundaries = list(range(0, output_len, window))
+        boundaries.append(output_len)
+        cu_seqlens = torch.tensor(
+            boundaries, dtype=torch.int32, device=input_features.device
+        )
+        return self._forward_encoder_core(
+            hidden_states, cu_seqlens, window if output_len > window else None
+        )
 
     @auto_docstring
     def forward(
@@ -870,26 +964,7 @@ class Qwen3ASRAudioEncoder(Qwen3ASRPreTrainedModel):
         padded_feature, padded_mask_after_cnn = self._pack_audio(
             input_features, feature_lens
         )
-        padded_feature = padded_feature.unsqueeze(1)
-        # Split to chunk to avoid OOM during convolution
-        padded_embeds = []
-        for chunk in padded_feature.split(self.conv_chunksize, dim=0):
-            padded_embed = F.gelu(self.conv2d1(chunk))
-            padded_embed = F.gelu(self.conv2d2(padded_embed))
-            padded_embed = F.gelu(self.conv2d3(padded_embed))
-            padded_embeds.append(padded_embed)
-        padded_embed = torch.cat(padded_embeds, dim=0)
-        b, c, f, t = padded_embed.size()
-        padded_embed = self.conv_out(
-            padded_embed.permute(0, 3, 1, 2).contiguous().view(b, t, c * f)
-        )
-
-        positional_embedding = (
-            self.positional_embedding.positional_embedding[: padded_embed.shape[1], :]
-            .unsqueeze(0)
-            .to(padded_embed.dtype)
-        )
-        padded_embed = padded_embed + positional_embedding
+        padded_embed = self._embed_audio_chunks(padded_feature)
         hidden_states = padded_embed[padded_mask_after_cnn]
         cu_chunk_lens = [0]
         window_aftercnn = padded_mask_after_cnn.shape[-1] * (
@@ -900,11 +975,18 @@ class Qwen3ASRAudioEncoder(Qwen3ASRPreTrainedModel):
             remainder = cnn_len % window_aftercnn
             if remainder != 0:
                 cu_chunk_lens += [remainder]
-        cu_seqlens = torch.tensor(cu_chunk_lens, device=aftercnn_lens.device).cumsum(
+        cu_seqlens = torch.tensor(cu_chunk_lens, device=hidden_states.device).cumsum(
             -1, dtype=torch.int32
         )
 
-        hidden_states = self._forward_encoder_core(hidden_states, cu_seqlens)
+        window_size = (
+            window_aftercnn
+            if feature_lens.numel() == 1 and len(cu_chunk_lens) > 2
+            else None
+        )
+        hidden_states = self._forward_encoder_core(
+            hidden_states, cu_seqlens, window_size
+        )
         return BaseModelOutput(last_hidden_state=hidden_states)
 
     def padded_and_mask_function(
@@ -1355,6 +1437,13 @@ class Qwen3ASRThinkerForConditionalGeneration(
             audio_feature_lengths = feature_attention_mask.sum(-1)
         feature_lens = audio_feature_lengths
 
+        if feature_lens.numel() == 1 and self.audio_tower.n_window == 50:
+            feature_len = int(feature_lens[0])
+            if feature_len > 0:
+                return self.audio_tower._forward_single_audio(
+                    input_features[0], feature_len
+                )
+
         # audio encoder do not support batch inference to keep precision
         audio_features = []
         for input_feature, feature_len in zip(input_features, feature_lens):
@@ -1450,15 +1539,13 @@ class Qwen3ASRThinkerForConditionalGeneration(
                 input_ids, inputs_embeds=inputs_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
-
-        if feature_attention_mask is not None:
-            audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
+            del audio_features
 
         if attention_mask is not None and position_ids is None:
             if (
-                cache_position is None
-                or (cache_position is not None and cache_position[0] == 0)
-                or self.rope_deltas is None
+                self.rope_deltas is None
+                or cache_position is None
+                or cache_position[0] == 0
             ):
                 delta0 = (1 - attention_mask).sum(dim=-1).unsqueeze(1)
                 position_ids, rope_deltas = self.get_rope_index(

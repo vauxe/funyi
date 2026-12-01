@@ -5,7 +5,7 @@ from typing import Any, Callable, Protocol
 
 import torch
 
-from .cuda_serialization import CUDA_GRAPH_CAPTURE_LOCK
+from .cuda_serialization import CUDA_GRAPH_CAPTURE_LOCK, cuda_graph_warmup_stream
 
 
 class _CudaGraphLike(Protocol):
@@ -13,14 +13,16 @@ class _CudaGraphLike(Protocol):
 
     def reset(self) -> None: ...
 
+    def pool(self) -> tuple[int, int]: ...
+
 
 class AudioEncoderCoreCudaGraph:
     """Capture the fixed-shape transformer core of the ASR audio encoder.
 
     Audio packing and convolution stay eager because their shapes can vary.
-    Once a shape has been captured, identical shapes replay the encoder layers
-    and final projections through one CUDA graph. Other shapes keep using the
-    original eager core.
+    Identical inputs replay the encoder layers and final projections at their
+    captured shape. The realtime service can prewarm shorter single-window
+    shapes into the same memory pool. Other shapes use the eager core.
     """
 
     def __init__(self, audio_tower: Any) -> None:
@@ -29,13 +31,16 @@ class AudioEncoderCoreCudaGraph:
             raise RuntimeError(
                 "audio_cuda_graph requires an audio tower with _forward_encoder_core"
             )
-        self._original_forward: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        self._original_forward: Callable[
+            [torch.Tensor, torch.Tensor, int | None], torch.Tensor
+        ]
         self._original_forward = original_forward
         self._graph: _CudaGraphLike | None = None
         self._static_hidden_states: torch.Tensor | None = None
         self._static_cu_seqlens: torch.Tensor | None = None
         self._output: torch.Tensor | None = None
         self._signature: tuple[Any, ...] | None = None
+        self._short_graphs: dict[tuple[Any, ...], torch.cuda.CUDAGraph] = {}
         self._runtime_capture_enabled = True
 
     @property
@@ -44,7 +49,9 @@ class AudioEncoderCoreCudaGraph:
 
     @staticmethod
     def _input_signature(
-        hidden_states: torch.Tensor, cu_seqlens: torch.Tensor
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        window_size: int | None = None,
     ) -> tuple[Any, ...]:
         return (
             tuple(hidden_states.shape),
@@ -53,6 +60,7 @@ class AudioEncoderCoreCudaGraph:
             tuple(cu_seqlens.shape),
             cu_seqlens.dtype,
             cu_seqlens.device,
+            window_size,
         )
 
     def _capture_allowed(self, hidden_states: torch.Tensor) -> bool:
@@ -65,33 +73,45 @@ class AudioEncoderCoreCudaGraph:
 
     @torch.inference_mode()
     def __call__(
-        self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        window_size: int | None = None,
     ) -> torch.Tensor:
-        signature = self._input_signature(hidden_states, cu_seqlens)
-        if self._graph is not None and signature == self._signature:
+        signature = self._input_signature(hidden_states, cu_seqlens, window_size)
+        graph = (
+            self._graph
+            if signature == self._signature
+            else self._short_graphs.get(signature)
+        )
+        if graph is not None:
             assert self._static_hidden_states is not None
             assert self._static_cu_seqlens is not None
             assert self._output is not None
-            self._static_hidden_states.copy_(hidden_states)
-            self._static_cu_seqlens.copy_(cu_seqlens)
-            self._graph.replay()
+            count = hidden_states.size(0)
+            self._static_hidden_states[:count].copy_(hidden_states)
+            self._static_cu_seqlens[: cu_seqlens.numel()].copy_(cu_seqlens)
+            graph.replay()
             # get_audio_features can retain multiple audio outputs until torch.cat;
             # return owned storage so a later replay cannot overwrite an earlier item.
-            return self._output.clone()
+            return self._output[:count].clone()
 
         if (
             self._graph is None
             and self._runtime_capture_enabled
             and self._capture_allowed(hidden_states)
         ):
-            self._capture_graph(hidden_states, cu_seqlens)
+            self._capture_graph(hidden_states, cu_seqlens, window_size)
             assert self._output is not None
             return self._output.clone()
 
-        return self._original_forward(hidden_states, cu_seqlens)
+        return self._original_forward(hidden_states, cu_seqlens, window_size)
 
     def _capture_graph(
-        self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        window_size: int | None,
     ) -> None:
         static_hidden_states = torch.empty_like(hidden_states)
         static_cu_seqlens = torch.empty_like(cu_seqlens)
@@ -99,28 +119,50 @@ class AudioEncoderCoreCudaGraph:
         static_cu_seqlens.copy_(cu_seqlens)
 
         with CUDA_GRAPH_CAPTURE_LOCK:
-            side_stream = torch.cuda.Stream()
-            side_stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side_stream):
+            with cuda_graph_warmup_stream(hidden_states.device):
                 for _ in range(3):
                     self._original_forward(
                         static_hidden_states,
                         static_cu_seqlens,
+                        window_size,
                     )
-            torch.cuda.current_stream().wait_stream(side_stream)
 
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 output = self._original_forward(
                     static_hidden_states,
                     static_cu_seqlens,
+                    window_size,
                 )
 
+        graph.replay()
         self._static_hidden_states = static_hidden_states
         self._static_cu_seqlens = static_cu_seqlens
         self._output = output
-        self._signature = self._input_signature(hidden_states, cu_seqlens)
+        self._signature = self._input_signature(hidden_states, cu_seqlens, window_size)
         self._graph = graph
+
+    @torch.inference_mode()
+    def prewarm_single_window_shapes(self, lengths: tuple[int, ...]) -> None:
+        assert self._graph is not None
+        assert self._static_hidden_states is not None
+        assert self._static_cu_seqlens is not None
+        assert self._output is not None
+        pool = self._graph.pool()
+        boundaries = self._static_cu_seqlens[:2]
+        with CUDA_GRAPH_CAPTURE_LOCK:
+            for length in lengths:
+                if length >= self._static_hidden_states.size(0):
+                    continue
+                inputs = self._static_hidden_states[:length]
+                output = self._output[:length]
+                boundaries[0] = 0
+                boundaries[1] = length
+                self._original_forward(inputs, boundaries, None)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool):
+                    output.copy_(self._original_forward(inputs, boundaries, None))
+                self._short_graphs[self._input_signature(inputs, boundaries)] = graph
 
     def freeze_runtime_capture(self) -> None:
         if self._graph is None:
@@ -135,6 +177,7 @@ class AudioEncoderCoreCudaGraph:
         graph = self._graph
         if graph is not None:
             graph.reset()
+        self._short_graphs.clear()
         self._graph = None
         self._static_hidden_states = None
         self._static_cu_seqlens = None

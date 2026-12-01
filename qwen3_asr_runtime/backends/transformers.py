@@ -16,7 +16,7 @@ from ..hf_qwen3_asr import (
     Qwen3ASRProcessor,
 )
 from ..flashinfer_attention import register_flashinfer
-from ..fused_linears import patch_model_fused_linears
+from ..fused_linears import patch_audio_qkv, patch_model_fused_linears
 from ..fused_rmsnorm import patch_model_rmsnorms
 from ..quant_linears import patch_model_quantized_linears
 from ..spec_decode import spec_decode_generate
@@ -62,13 +62,21 @@ class TransformersASRBackend(ASRRuntimeBackend):
         use_flashinfer = bool(kwargs.pop("flashinfer", False))
         use_fused_rmsnorm = bool(kwargs.pop("fused_rmsnorm", False))
         use_fused_linears = bool(kwargs.pop("fused_linears", False))
+        use_audio_qkv_fusion = bool(kwargs.pop("audio_qkv_fusion", False))
         use_quantized_linears = bool(kwargs.pop("quantized_linears", False))
+        use_packed_vocabulary = bool(kwargs.pop("packed_vocabulary", False))
         if "quantized_linear_components" in kwargs:
             raise RuntimeError(
                 "quantized_linear_components was removed; W8A16 now always uses qkv and gate_up."
             )
         if use_quantized_linears and not use_fused_linears:
             raise RuntimeError("quantized_linears=True requires fused_linears=True")
+        if use_packed_vocabulary and not (
+            cuda_graph and use_flashinfer and use_fused_rmsnorm and use_fused_linears
+        ):
+            raise ValueError(
+                "packed_vocabulary=True requires cuda_graph, flashinfer, fused_rmsnorm, and fused_linears"
+            )
 
         if use_flashinfer:
             if not register_flashinfer("flashinfer"):
@@ -91,6 +99,8 @@ class TransformersASRBackend(ASRRuntimeBackend):
             summary = patch_model_fused_linears(model)
             if summary["attn_fused"] == 0 and summary["mlp_fused"] == 0:
                 raise RuntimeError("fused_linears=True but no layers were fused")
+        if use_audio_qkv_fusion:
+            patch_audio_qkv(model.thinker.audio_tower)
         if use_quantized_linears:
             summary = patch_model_quantized_linears(model)
             if summary["qkv"] == 0 and summary["gate_up"] == 0:
@@ -98,7 +108,7 @@ class TransformersASRBackend(ASRRuntimeBackend):
                     "quantized_linears=True but no linears were quantized"
                 )
         cls._prepare_inference_only_model(model)
-        if use_fused_linears or use_quantized_linears:
+        if use_fused_linears or use_quantized_linears or use_audio_qkv_fusion:
             cls._release_patch_time_cuda_cache(model)
         processor = AutoProcessor.from_pretrained(
             pretrained_model_name_or_path,
@@ -109,6 +119,16 @@ class TransformersASRBackend(ASRRuntimeBackend):
             backend.enable_audio_cuda_graph()
         if cuda_graph:
             backend.enable_cuda_graph(graph_len_bucket=cuda_graph_len_bucket)
+        if use_packed_vocabulary:
+            decoder = backend._cuda_graph_decoder
+            if decoder is None or decoder._fused_decode is None:
+                raise ValueError(
+                    "packed_vocabulary=True requires the SM120 BF16 decoder"
+                )
+            from ..cuda_packed_vocabulary import pack_tied_vocabulary
+
+            if not pack_tied_vocabulary(model.thinker):
+                raise RuntimeError("could not pack the tied Qwen3-ASR-1.7B vocabulary")
         return backend
 
     def enable_audio_cuda_graph(self) -> None:
@@ -139,6 +159,76 @@ class TransformersASRBackend(ASRRuntimeBackend):
             self._cuda_graph_decoder.freeze_runtime_capture()
         if self._audio_cuda_graph_runtime is not None:
             self._audio_cuda_graph_runtime.freeze_runtime_capture()
+
+    def _prepare_realtime_cuda_stream(self) -> torch.cuda.Stream | None:
+        decoder = self._cuda_graph_decoder
+        if (
+            decoder is None
+            or decoder._fused_decode is None
+            or self._audio_cuda_graph_runtime is None
+            or type(decoder.thinker.model.layers[0].self_attn.qkv_proj)
+            is not torch.nn.Linear
+        ):
+            return None
+
+        from ..cuda_packed_vocabulary import pack_tied_vocabulary
+
+        if not pack_tied_vocabulary(decoder.thinker, short_prefill=True):
+            return None
+        tower = decoder.thinker.audio_tower
+        for conv in (tower.conv2d1, tower.conv2d2, tower.conv2d3):
+            torch.nn.utils.convert_conv2d_weight_memory_format(
+                conv, torch.channels_last
+            )
+        stream = torch.cuda.Stream(device=decoder.device)
+        stream.wait_stream(torch.cuda.current_stream(decoder.device))
+        return stream
+
+    def _prewarm_realtime_start(
+        self, *, prompt: str, step_samples: int, unfixed_steps: int
+    ) -> None:
+        from ..hf_qwen3_asr.modeling_qwen3_asr import _get_feat_extract_output_lengths
+        from ..live_start_cuda import TextPrefillCudaGraphs
+
+        decoder = self._cuda_graph_decoder
+        audio = self._audio_cuda_graph_runtime
+        assert decoder is not None and audio is not None
+        tower = self.model.thinker.audio_tower
+        hop = self.processor.feature_extractor.hop_length
+        step_frames, remainder = divmod(step_samples, hop)
+        if tower.n_window != 50 or remainder:
+            return
+
+        sizes = set()
+        draft_sizes = set()
+        draft_width = 3
+        for step in range(1, unfixed_steps + 1):
+            inputs = self.processor(
+                text=[prompt],
+                audio=[np.zeros(step * step_samples, dtype=np.float32)],
+                return_tensors="pt",
+                padding=True,
+            )
+            size = inputs["input_ids"].size(1)
+            sizes.add(size)
+            if step > 1:
+                draft_sizes.add(size + draft_width)
+        if sizes:
+            # Cover partial chunks within the next power-of-two staging size.
+            minimum = min(sizes) - _get_feat_extract_output_lengths(step_frames) + 1
+            maximum = 1 << (max(sizes | draft_sizes) - 1).bit_length()
+            sizes.update(range(minimum, maximum + 1))
+        graphs = TextPrefillCudaGraphs.install(
+            decoder, audio, tuple(sorted(sizes | draft_sizes))
+        )
+        if graphs is not None and draft_sizes.issubset(graphs.graphs):
+            self._early_draft_width = draft_width
+        audio.prewarm_single_window_shapes(
+            tuple(
+                _get_feat_extract_output_lengths(frames)
+                for frames in range(step_frames, tower.n_window_infer + 1, step_frames)
+            )
+        )
 
     def prewarm_cuda_graph(
         self, *, prompt: str, wav: np.ndarray, max_new_tokens: int
@@ -206,7 +296,9 @@ class TransformersASRBackend(ASRRuntimeBackend):
         inputs = self.processor(
             text=[prompt], audio=[wav], return_tensors="pt", padding=True
         )
-        inputs = self._move_inputs(inputs)
+        inputs = self._move_inputs(
+            inputs, keep_feature_mask_on_cpu=self._cuda_graph_decoder is not None
+        )
         prompt_len = int(inputs["input_ids"].shape[1])
         draft = list(draft_ids)
         if self._cuda_graph_decoder is not None:
@@ -221,6 +313,7 @@ class TransformersASRBackend(ASRRuntimeBackend):
                     stats=stats,
                 )
             except CudaGraphCaptureRequired:
+                inputs = self._move_inputs(inputs)
                 sequences = spec_decode_generate(
                     self.model.thinker,
                     input_ids=inputs["input_ids"],
@@ -272,15 +365,14 @@ class TransformersASRBackend(ASRRuntimeBackend):
             inputs = self.processor(
                 text=prompt_batch, audio=wav_batch, return_tensors="pt", padding=True
             )
-            inputs = self._move_inputs(inputs)
+            graph_decoder = self._cuda_graph_decoder if len(prompt_batch) == 1 else None
+            inputs = self._move_inputs(
+                inputs, keep_feature_mask_on_cpu=graph_decoder is not None
+            )
             prompt_len = int(inputs["input_ids"].shape[1])
-            if (
-                self._cuda_graph_decoder is not None
-                and prompt_batch
-                and len(prompt_batch) == 1
-            ):
+            if graph_decoder is not None:
                 try:
-                    sequences = self._cuda_graph_decoder.generate(
+                    sequences = graph_decoder.generate(
                         input_ids=inputs["input_ids"],
                         input_features=inputs.get("input_features"),
                         attention_mask=inputs["attention_mask"],
@@ -289,7 +381,7 @@ class TransformersASRBackend(ASRRuntimeBackend):
                     )
                 except CudaGraphCaptureRequired:
                     outputs = self._generate_with_hf(
-                        inputs, max_new_tokens=max_new_tokens
+                        self._move_inputs(inputs), max_new_tokens=max_new_tokens
                     )
                     sequences = (
                         outputs.sequences if hasattr(outputs, "sequences") else outputs
@@ -307,7 +399,9 @@ class TransformersASRBackend(ASRRuntimeBackend):
             outs.extend(list(decoded))
         return outs
 
-    def _move_inputs(self, inputs: Any) -> Any:
+    def _move_inputs(
+        self, inputs: Any, *, keep_feature_mask_on_cpu: bool = False
+    ) -> Any:
         if not hasattr(inputs, "items"):
             if self.device is not None:
                 inputs = inputs.to(self.device)
@@ -315,15 +409,27 @@ class TransformersASRBackend(ASRRuntimeBackend):
                 inputs = inputs.to(self.dtype)
             return inputs
 
+        async_graph_inputs = (
+            keep_feature_mask_on_cpu
+            and self.device is not None
+            and torch.device(self.device).type == "cuda"
+        )
         for key, value in list(inputs.items()):
-            if not torch.is_tensor(value):
+            if not torch.is_tensor(value) or (
+                keep_feature_mask_on_cpu and key == "feature_attention_mask"
+            ):
                 continue
             kwargs: Dict[str, Any] = {}
             if self.device is not None:
                 kwargs["device"] = self.device
             if self.dtype is not None and torch.is_floating_point(value):
                 kwargs["dtype"] = self.dtype
-            if kwargs:
+            if async_graph_inputs and value.device.type == "cpu":
+                # Cast on the host to avoid a temporary CUDA tensor during upload.
+                if "dtype" in kwargs:
+                    value = value.to(dtype=kwargs.pop("dtype"))
+                inputs[key] = value.pin_memory().to(**kwargs, non_blocking=True)
+            elif kwargs:
                 inputs[key] = value.to(**kwargs)
         return inputs
 
